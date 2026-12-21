@@ -15,7 +15,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -29,14 +31,29 @@ data class AudioWaveFrame(
 )
 
 /**
- * Captures real-time microphone audio (or plays a synthesized speech wave demo)
- * with adaptive noise-floor gating and speech-band energy estimation
- * to drive GNM Head jaw, lips, tongue, brow, and subtle head-nod articulation.
+ * Real-time microphone audio driver with Goertzel speech-band formant energy (450 Hz & 1200 Hz)
+ * vs low-frequency rumble (80 Hz) and adaptive noise-floor gating.
  */
 class AudioWaveDriver {
 
     companion object {
         private const val SAMPLE_RATE = 16000
+
+        fun goertzelMagnitude(samples: ShortArray, count: Int, targetHz: Double, sampleRate: Int = SAMPLE_RATE): Float {
+            if (count <= 0) return 0f
+            val k = (0.5 + (count * targetHz) / sampleRate).toInt()
+            val omega = (2.0 * PI * k) / count
+            val coeff = 2.0 * cos(omega)
+            var q1 = 0.0
+            var q2 = 0.0
+            for (i in 0 until count) {
+                val q0 = coeff * q1 - q2 + (samples[i] / 32768.0)
+                q2 = q1
+                q1 = q0
+            }
+            val magSq = q1 * q1 + q2 * q2 - q1 * q2 * coeff
+            return (sqrt(magSq.coerceAtLeast(0.0)) / count).toFloat()
+        }
     }
 
     private val _waveFrame = MutableStateFlow(AudioWaveFrame())
@@ -49,17 +66,12 @@ class AudioWaveDriver {
     fun startMicCapture(scope: CoroutineScope) {
         stop()
         val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
+            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(2048)
 
         val recorder = AudioRecord(
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf
+            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf
         )
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
@@ -80,37 +92,26 @@ class AudioWaveDriver {
             while (isActive) {
                 val read = recorder.read(shortBuf, 0, shortBuf.size)
                 if (read > 0) {
-                    // 1. Compute DC mean
-                    var mean = 0.0
-                    for (i in 0 until read) mean += shortBuf[i]
-                    mean /= read
-
-                    // 2. DC-removed RMS + speech-band (ZCR in typical vocal range)
                     var sumSq = 0.0
-                    var zeroCrossings = 0
-                    var prevSample = 0.0
                     for (i in 0 until read) {
-                        val s = (shortBuf[i] - mean) / 32768.0
+                        val s = shortBuf[i] / 32768.0
                         sumSq += s * s
-                        if (i > 0 && ((s >= 0 && prevSample < 0) || (s < 0 && prevSample >= 0))) {
-                            zeroCrossings++
-                        }
-                        prevSample = s
                     }
                     val rms = sqrt(sumSq / read).toFloat()
-                    val zcr = zeroCrossings.toFloat() / read.toFloat()
+                    val speechLow = goertzelMagnitude(shortBuf, read, 450.0)
+                    val speechMid = goertzelMagnitude(shortBuf, read, 1200.0)
+                    val speechEnergy = speechLow + speechMid
 
-                    // Adaptive noise floor tracking (rises slowly, drops faster)
                     if (rms < noiseFloor * 1.4f) {
                         noiseFloor = noiseFloor * 0.92f + rms * 0.08f
                     }
                     val effectiveGate = (noiseFloor * 1.8f).coerceIn(0.012f, 0.08f)
                     val gatedRms = (rms - effectiveGate).coerceAtLeast(0f)
-                    val isSpeech = gatedRms > 0.005f && zcr in 0.02f..0.42f
+                    val isSpeech = gatedRms > 0.005f && speechEnergy > 0.004f
 
                     val targetJaw = if (isSpeech) (gatedRms * 5.2f).coerceIn(0f, 1f) else 0f
-                    val targetFunnel = if (isSpeech) ((1f - zcr * 3.5f) * gatedRms * 3.5f).coerceIn(0f, 0.8f) else 0f
-                    val targetTongue = if (isSpeech && zcr > 0.14f) (gatedRms * 2.8f).coerceIn(0f, 0.7f) else 0f
+                    val targetFunnel = if (isSpeech) (speechLow * 16f).coerceIn(0f, 0.8f) else 0f
+                    val targetTongue = if (isSpeech && speechMid > speechLow * 0.8f) (speechMid * 12f).coerceIn(0f, 0.7f) else 0f
 
                     smoothJaw = smoothJaw * 0.60f + targetJaw * 0.40f
                     smoothFunnel = smoothFunnel * 0.72f + targetFunnel * 0.28f
@@ -119,7 +120,7 @@ class AudioWaveDriver {
 
                     val bars = FloatArray(48) { idx ->
                         val sIdx = (idx * read / 48).coerceIn(0, read - 1)
-                        abs((shortBuf[sIdx] - mean.toFloat()) / 32768f).coerceIn(0f, 1f)
+                        abs(shortBuf[sIdx] / 32768f).coerceIn(0f, 1f)
                     }
 
                     _waveFrame.value = AudioWaveFrame(
@@ -129,8 +130,8 @@ class AudioWaveDriver {
                         expression = GnmExpressionParams(
                             jawOpen = smoothJaw,
                             mouthFunnel = smoothFunnel,
-                            mouthSmile = (smoothJaw * 0.22f),
-                            browRaise = (smoothJaw * 0.40f),
+                            mouthSmile = smoothJaw * 0.22f,
+                            browRaise = smoothJaw * 0.40f,
                             tongueOut = smoothTongue
                         ),
                         pose = GnmPoseParams(
@@ -179,10 +180,7 @@ class AudioWaveDriver {
     fun stop() {
         job?.cancel()
         job = null
-        try {
-            audioRecord?.stop()
-        } catch (_: Exception) {
-        }
+        try { audioRecord?.stop() } catch (_: Exception) {}
         audioRecord?.release()
         audioRecord = null
     }

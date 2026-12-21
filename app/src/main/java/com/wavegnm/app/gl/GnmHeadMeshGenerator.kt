@@ -13,9 +13,9 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Starts immediately with a lightweight procedural mesh (zero main-thread blocking),
- * and asynchronously loads the real 17,821-vertex google/GNM v4 Head mesh from
- * assets/gnm_head_mobile.bin on Dispatchers.IO.
+ * Loads the real exported google/GNM v4 Head mesh (assets/gnm_head_mobile.bin:
+ * 17,821 vertices, 35,324 triangles, 7 anatomical regions, 6 identity + 6 expression bases)
+ * asynchronously on Dispatchers.IO, with zero-allocation buffer reuse and eyeball gaze rotation.
  */
 class GnmHeadMeshGenerator {
 
@@ -48,11 +48,18 @@ class GnmHeadMeshGenerator {
         val wireIndices: ShortArray,
         val idBasis: FloatArray,
         val exprBasis: FloatArray,
+        val leftEyeCenter: FloatArray,
+        val rightEyeCenter: FloatArray,
         val isRealGnmMesh: Boolean
     )
 
     @Volatile
     private var activeData: MeshData = createProceduralFallback()
+
+    // Reusable working buffers (eliminates per-frame GC churn)
+    private var workPositions = FloatArray(0)
+    private var workNormals = FloatArray(0)
+    private var workColors = FloatArray(0)
 
     val isRealGnmMesh: Boolean
         get() = activeData.isRealGnmMesh
@@ -92,16 +99,27 @@ class GnmHeadMeshGenerator {
         buf.position(buf.position() + numTriangles * 3 * 2)
 
         val idBasis = FloatArray(numIdBasis * numVertices * 3)
-        for (i in idBasis.indices) {
-            idBasis[i] = halfToFloat(buf.short)
-        }
+        for (i in idBasis.indices) idBasis[i] = halfToFloat(buf.short)
 
         val exprBasis = FloatArray(numExprBasis * numVertices * 3)
-        for (i in exprBasis.indices) {
-            exprBasis[i] = halfToFloat(buf.short)
-        }
+        for (i in exprBasis.indices) exprBasis[i] = halfToFloat(buf.short)
 
-        val wireIndices = buildWireframeIndices(triIndices)
+        // Compute left/right eyeball centroids for gaze articulation
+        var lx = 0f; var ly = 0f; var lz = 0f; var lc = 0
+        var rx = 0f; var ry = 0f; var rz = 0f; var rc = 0
+        for (i in 0 until numVertices) {
+            val rid = regionIds[i].toInt()
+            if (rid in REGION_EYE_SCLERA..REGION_EYE_PUPIL) {
+                val x = templatePositions[i * 3]
+                val y = templatePositions[i * 3 + 1]
+                val z = templatePositions[i * 3 + 2]
+                if (x < 0f) { lx += x; ly += y; lz += z; lc++ }
+                else { rx += x; ry += y; rz += z; rc++ }
+            }
+        }
+        val leftCenter = if (lc > 0) floatArrayOf(lx / lc, ly / lc, lz / lc) else floatArrayOf(-0.2f, 0.1f, 0.4f)
+        val rightCenter = if (rc > 0) floatArrayOf(rx / rc, ry / rc, rz / rc) else floatArrayOf(0.2f, 0.1f, 0.4f)
+
         activeData = MeshData(
             numVertices = numVertices,
             numTriangles = numTriangles,
@@ -110,9 +128,11 @@ class GnmHeadMeshGenerator {
             templatePositions = templatePositions,
             regionIds = regionIds,
             triIndices = triIndices,
-            wireIndices = wireIndices,
+            wireIndices = buildWireframeIndices(triIndices),
             idBasis = idBasis,
             exprBasis = exprBasis,
+            leftEyeCenter = leftCenter,
+            rightEyeCenter = rightCenter,
             isRealGnmMesh = true
         )
         return true
@@ -127,10 +147,7 @@ class GnmHeadMeshGenerator {
             if (mant == 0) return java.lang.Float.intBitsToFloat(sign)
             var m = mant
             var e = 127 - 14
-            while ((m and 0x0400) == 0) {
-                m = m shl 1
-                e--
-            }
+            while ((m and 0x0400) == 0) { m = m shl 1; e-- }
             m = m and 0x03FF
             return java.lang.Float.intBitsToFloat(sign or (e shl 23) or (m shl 13))
         } else if (exp == 31) {
@@ -139,71 +156,88 @@ class GnmHeadMeshGenerator {
         return java.lang.Float.intBitsToFloat(sign or ((exp + (127 - 15)) shl 23) or (mant shl 13))
     }
 
+    @Synchronized
     fun generate(state: GnmHeadState): MeshBuffers {
         val data = activeData
-        val positions = data.templatePositions.copyOf()
+        val stride = data.numVertices * 3
+        if (workPositions.size != stride) {
+            workPositions = FloatArray(stride)
+            workNormals = FloatArray(stride)
+            workColors = FloatArray(stride)
+        }
+        System.arraycopy(data.templatePositions, 0, workPositions, 0, stride)
+
         val id = state.identity
         val exp = state.expression
         val mode = state.renderMode
 
         if (data.isRealGnmMesh) {
             val idWeights = floatArrayOf(
-                id.faceWidth,
-                id.jawWidth,
-                id.noseProminence,
-                id.browRidge,
-                id.faceLength,
-                0f
+                id.faceWidth, id.jawWidth, id.noseProminence, id.browRidge, id.faceLength, 0f
             )
             val expWeights = floatArrayOf(
-                exp.jawOpen,
-                exp.mouthSmile,
-                exp.mouthFunnel,
-                exp.eyeBlinkLeft,
-                exp.eyeBlinkRight,
-                exp.tongueOut
+                exp.jawOpen, exp.mouthSmile, exp.mouthFunnel, exp.eyeBlinkLeft, exp.eyeBlinkRight, exp.tongueOut
             )
-            val stride = data.numVertices * 3
             for (k in 0 until minOf(data.numIdBasis, idWeights.size)) {
                 val w = idWeights[k]
                 if (abs(w) > 1e-4f) {
                     val base = k * stride
-                    for (i in 0 until stride) {
-                        positions[i] += w * data.idBasis[base + i]
-                    }
+                    for (i in 0 until stride) workPositions[i] += w * data.idBasis[base + i]
                 }
             }
             for (k in 0 until minOf(data.numExprBasis, expWeights.size)) {
                 val w = expWeights[k]
                 if (abs(w) > 1e-4f) {
                     val base = k * stride
-                    for (i in 0 until stride) {
-                        positions[i] += w * data.exprBasis[base + i]
+                    for (i in 0 until stride) workPositions[i] += w * data.exprBasis[base + i]
+                }
+            }
+
+            // Articulated eyeball gaze rotation
+            val gazeY = Math.toRadians(state.pose.gazeYawDeg.toDouble()).toFloat()
+            val gazeP = Math.toRadians(state.pose.gazePitchDeg.toDouble()).toFloat()
+            if (abs(gazeY) > 1e-3f || abs(gazeP) > 1e-3f) {
+                val cosY = cos(gazeY); val sinY = sin(gazeY)
+                val cosP = cos(gazeP); val sinP = sin(gazeP)
+                for (i in 0 until data.numVertices) {
+                    val rid = data.regionIds[i].toInt()
+                    if (rid in REGION_EYE_SCLERA..REGION_EYE_PUPIL) {
+                        val px = workPositions[i * 3]
+                        val py = workPositions[i * 3 + 1]
+                        val pz = workPositions[i * 3 + 2]
+                        val c = if (px < 0f) data.leftEyeCenter else data.rightEyeCenter
+                        val dx = px - c[0]; val dy = py - c[1]; val dz = pz - c[2]
+                        val rx1 = dx * cosY + dz * sinY
+                        val rz1 = -dx * sinY + dz * cosY
+                        val ry2 = dy * cosP - rz1 * sinP
+                        val rz2 = dy * sinP + rz1 * cosP
+                        workPositions[i * 3] = c[0] + rx1
+                        workPositions[i * 3 + 1] = c[1] + ry2
+                        workPositions[i * 3 + 2] = c[2] + rz2
                     }
                 }
             }
         } else {
             for (i in 0 until data.numVertices) {
-                val bx = positions[i * 3]
-                val by = positions[i * 3 + 1]
-                val bz = positions[i * 3 + 2]
-                positions[i * 3] = bx * (1f + id.faceWidth * 0.14f)
-                positions[i * 3 + 1] = by * (1f + id.faceLength * 0.10f) -
+                val bx = workPositions[i * 3]
+                val by = workPositions[i * 3 + 1]
+                val bz = workPositions[i * 3 + 2]
+                workPositions[i * 3] = bx * (1f + id.faceWidth * 0.14f)
+                workPositions[i * 3 + 1] = by * (1f + id.faceLength * 0.10f) -
                     (if (by < -0.18f && bz > 0.25f) exp.jawOpen * 0.14f else 0f)
-                positions[i * 3 + 2] = bz
+                workPositions[i * 3 + 2] = bz
             }
         }
 
-        val colors = FloatArray(data.numVertices * 3)
         for (i in 0 until data.numVertices) {
             val c = regionColor(data.regionIds[i].toInt(), mode)
-            colors[i * 3] = c[0]
-            colors[i * 3 + 1] = c[1]
-            colors[i * 3 + 2] = c[2]
+            workColors[i * 3] = c[0]
+            workColors[i * 3 + 1] = c[1]
+            workColors[i * 3 + 2] = c[2]
         }
 
-        val normals = computeVertexNormals(positions, data.triIndices)
-        return MeshBuffers(positions, normals, colors, data.triIndices, data.wireIndices)
+        computeVertexNormals(workPositions, data.triIndices, workNormals)
+        return MeshBuffers(workPositions, workNormals, workColors, data.triIndices, data.wireIndices)
     }
 
     fun exportToObj(state: GnmHeadState): String {
@@ -239,9 +273,7 @@ class GnmHeadMeshGenerator {
         val wire = ShortArray(indices.size * 2)
         var w = 0
         for (i in indices.indices step 3) {
-            val a = indices[i]
-            val b = indices[i + 1]
-            val c = indices[i + 2]
+            val a = indices[i]; val b = indices[i + 1]; val c = indices[i + 2]
             wire[w++] = a; wire[w++] = b
             wire[w++] = b; wire[w++] = c
             wire[w++] = c; wire[w++] = a
@@ -250,10 +282,8 @@ class GnmHeadMeshGenerator {
     }
 
     private fun createProceduralFallback(): MeshData {
-        val latSteps = 28
-        val lonSteps = 32
-        val rows = latSteps + 1
-        val cols = lonSteps + 1
+        val latSteps = 28; val lonSteps = 32
+        val rows = latSteps + 1; val cols = lonSteps + 1
         val numVertices = rows * cols
         val templatePositions = FloatArray(numVertices * 3)
         val regionIds = ByteArray(numVertices)
@@ -271,45 +301,33 @@ class GnmHeadMeshGenerator {
         val idxList = ArrayList<Short>(latSteps * lonSteps * 6)
         for (r in 0 until latSteps) {
             for (c in 0 until lonSteps) {
-                val i0 = r * cols + c
-                val i1 = i0 + 1
-                val i2 = (r + 1) * cols + c
-                val i3 = i2 + 1
+                val i0 = r * cols + c; val i1 = i0 + 1; val i2 = (r + 1) * cols + c; val i3 = i2 + 1
                 idxList.add(i0.toShort()); idxList.add(i2.toShort()); idxList.add(i1.toShort())
                 idxList.add(i1.toShort()); idxList.add(i2.toShort()); idxList.add(i3.toShort())
             }
         }
         val triIndices = idxList.toShortArray()
         return MeshData(
-            numVertices = numVertices,
-            numTriangles = triIndices.size / 3,
-            numIdBasis = 0,
-            numExprBasis = 0,
-            templatePositions = templatePositions,
-            regionIds = regionIds,
-            triIndices = triIndices,
-            wireIndices = buildWireframeIndices(triIndices),
-            idBasis = FloatArray(0),
-            exprBasis = FloatArray(0),
+            numVertices = numVertices, numTriangles = triIndices.size / 3,
+            numIdBasis = 0, numExprBasis = 0,
+            templatePositions = templatePositions, regionIds = regionIds,
+            triIndices = triIndices, wireIndices = buildWireframeIndices(triIndices),
+            idBasis = FloatArray(0), exprBasis = FloatArray(0),
+            leftEyeCenter = floatArrayOf(-0.2f, 0.1f, 0.4f),
+            rightEyeCenter = floatArrayOf(0.2f, 0.1f, 0.4f),
             isRealGnmMesh = false
         )
     }
 
-    private fun computeVertexNormals(positions: FloatArray, indices: ShortArray): FloatArray {
-        val normals = FloatArray(positions.size)
+    private fun computeVertexNormals(positions: FloatArray, indices: ShortArray, normals: FloatArray) {
+        normals.fill(0f)
         for (i in indices.indices step 3) {
             val i0 = (indices[i].toInt() and 0xFFFF) * 3
             val i1 = (indices[i + 1].toInt() and 0xFFFF) * 3
             val i2 = (indices[i + 2].toInt() and 0xFFFF) * 3
-            val ax = positions[i1] - positions[i0]
-            val ay = positions[i1 + 1] - positions[i0 + 1]
-            val az = positions[i1 + 2] - positions[i0 + 2]
-            val bx = positions[i2] - positions[i0]
-            val by = positions[i2 + 1] - positions[i0 + 1]
-            val bz = positions[i2 + 2] - positions[i0 + 2]
-            val nx = ay * bz - az * by
-            val ny = az * bx - ax * bz
-            val nz = ax * by - ay * bx
+            val ax = positions[i1] - positions[i0]; val ay = positions[i1 + 1] - positions[i0 + 1]; val az = positions[i1 + 2] - positions[i0 + 2]
+            val bx = positions[i2] - positions[i0]; val by = positions[i2 + 1] - positions[i0 + 1]; val bz = positions[i2 + 2] - positions[i0 + 2]
+            val nx = ay * bz - az * by; val ny = az * bx - ax * bz; val nz = ax * by - ay * bx
             normals[i0] += nx; normals[i0 + 1] += ny; normals[i0 + 2] += nz
             normals[i1] += nx; normals[i1 + 1] += ny; normals[i1 + 2] += nz
             normals[i2] += nx; normals[i2 + 1] += ny; normals[i2 + 2] += nz
@@ -317,14 +335,11 @@ class GnmHeadMeshGenerator {
         for (i in normals.indices step 3) {
             val len = sqrt(normals[i] * normals[i] + normals[i + 1] * normals[i + 1] + normals[i + 2] * normals[i + 2])
             if (len > 1e-6f) {
-                normals[i] /= len
-                normals[i + 1] /= len
-                normals[i + 2] /= len
+                normals[i] /= len; normals[i + 1] /= len; normals[i + 2] /= len
             } else {
                 normals[i + 2] = 1f
             }
         }
-        return normals
     }
 
     private fun regionColor(region: Int, mode: RenderMode): FloatArray {

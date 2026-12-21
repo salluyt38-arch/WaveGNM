@@ -1,722 +1,518 @@
 package com.wavegnm.app
 
 import android.Manifest
-import android.app.Activity
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.*
 import androidx.activity.ComponentActivity
-import androidx.activity.SystemBarStyle
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.app.ActivityCompat
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import com.wavegnm.app.gl.GnmGlRenderer
 import com.wavegnm.app.gl.GnmGlSurfaceView
-import com.wavegnm.app.gnm.LandmarkInferenceResult
-import com.wavegnm.app.gnm.ModelDownloadState
 import com.wavegnm.app.model.RenderMode
 import com.wavegnm.app.model.WaveGnmMode
-import com.wavegnm.app.ui.CameraPreviewWithLandmarks
+import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
 
+/**
+ * Pure Android View MainActivity structured like WaveGuard:
+ * - Zero Jetpack Compose / Material3 / LiteRT / ML Kit dependencies
+ * - Page.SETUP: BYOK Custom AI Provider API Key Gate
+ * - Page.HOME: Top OpenGL ES 3D GNM Head + Live Mirror / Photo-Video / Wave Talk
+ */
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: WaveGnmViewModel by viewModels()
+    private val vm: WaveGnmViewModel by viewModels()
+    private val cameraExecutor = Executors.newSingleThreadExecutor()
+
+    private lateinit var rootLayout: LinearLayout
+    private lateinit var statusLabel: TextView
+    private lateinit var glRenderer: GnmGlRenderer
+    private var glView: GnmGlSurfaceView? = null
+    private var previewView: PreviewView? = null
+    private var useFrontCamera = true
+
+    private var modeContainer: FrameLayout? = null
+    private var photoPreviewImg: ImageView? = null
+
+    private val cameraPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) startCameraPreview()
+        else Toast.makeText(this, "Camera permission needed for Live 3D Mirror", Toast.LENGTH_SHORT).show()
+    }
+
+    private val micPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) vm.startAudioWave(useMic = true)
+        else Toast.makeText(this, "Mic permission needed for Live Mic Wave Talk", Toast.LENGTH_SHORT).show()
+    }
+
+    private val photoPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        uri?.let { vm.reconstructFromPhoto(it) }
+    }
+
+    private val videoPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        uri?.let { vm.reconstructFromVideo(it) }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        try {
-            enableEdgeToEdge(
-                statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-                navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
-            )
-        } catch (_: Throwable) {
+        glRenderer = GnmGlRenderer(vm.meshGenerator)
+
+        rootLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B1020"))
+            fitsSystemWindows = true
         }
-        setContent {
-            WaveGnmTheme {
-                WaveGnmScreen(viewModel)
+        setContentView(rootLayout)
+
+        lifecycleScope.launch {
+            vm.headState.collect { glRenderer.targetState = it }
+        }
+        lifecycleScope.launch {
+            vm.aiStatus.collect { msg ->
+                if (::statusLabel.isInitialized) statusLabel.text = msg
             }
         }
-    }
-}
-
-@Composable
-fun WaveGnmTheme(content: @Composable () -> Unit) {
-    val colors = darkColorScheme(
-        primary = Color(0xFF4CC9F0),
-        secondary = Color(0xFFF72585),
-        background = Color(0xFF0B1020),
-        surface = Color(0xFF131B33),
-        onBackground = Color(0xFFF1F5F9),
-        onSurface = Color(0xFFF1F5F9)
-    )
-    MaterialTheme(colorScheme = colors, content = content)
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun WaveGnmScreen(vm: WaveGnmViewModel) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val mode by vm.mode.collectAsState()
-    val headState by vm.headState.collectAsState()
-    val modelState by vm.modelState.collectAsState()
-    val lastInference by vm.lastInference.collectAsState()
-    val reconstructPreview by vm.reconstructPreview.collectAsState()
-    val reconstructStatus by vm.reconstructStatus.collectAsState()
-    val isProcessingMedia by vm.isProcessingMedia.collectAsState()
-    val audioWave by vm.audioWaveFrame.collectAsState()
-    val isAudioRunning by vm.isAudioRunning.collectAsState()
-
-    var showPrivacyDialog by remember { mutableStateOf(false) }
-
-    val glRenderer = remember { GnmGlRenderer(vm.meshGenerator) }
-    var glSurfaceView by remember { mutableStateOf<GnmGlSurfaceView?>(null) }
-
-    LaunchedEffect(headState) {
-        glRenderer.targetState = headState
-    }
-
-    DisposableEffect(lifecycleOwner, glSurfaceView) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_RESUME -> glSurfaceView?.onResume()
-                Lifecycle.Event.ON_PAUSE -> glSurfaceView?.onPause()
-                else -> {}
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("WaveGNM", fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.width(8.dp))
-                        Surface(
-                            color = Color(0xFF1E293B),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text(
-                                text = if (vm.meshGenerator.isRealGnmMesh) "GNM v4 • 17.8K" else "GNM v4",
-                                fontSize = 11.sp,
-                                color = Color(0xFF4CC9F0),
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                            )
-                        }
+        lifecycleScope.launch {
+            vm.reconstructPreview.collect { bmp ->
+                photoPreviewImg?.apply {
+                    if (bmp != null) {
+                        visibility = View.VISIBLE
+                        setImageBitmap(bmp)
+                    } else {
+                        visibility = View.GONE
                     }
-                },
-                actions = {
-                    IconButton(onClick = {
-                        vm.resetHeadState()
-                        glRenderer.orbitYaw = 0f
-                        glRenderer.orbitPitch = 5f
-                        glRenderer.cameraDistance = 2.65f
-                    }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Reset Head")
-                    }
-                    IconButton(onClick = { showPrivacyDialog = true }) {
-                        Icon(Icons.Default.Info, contentDescription = "Privacy & License")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color(0xFF0B1020)
-                )
-            )
-        },
-        bottomBar = {
-            NavigationBar(containerColor = Color(0xFF131B33)) {
-                WaveGnmMode.entries.forEach { tab ->
-                    val icon = when (tab) {
-                        WaveGnmMode.LIVE_CAMERA -> Icons.Default.Face
-                        WaveGnmMode.RECONSTRUCT -> Icons.Default.PhotoLibrary
-                        WaveGnmMode.AUDIO_WAVE -> Icons.Default.GraphicEq
-                    }
-                    NavigationBarItem(
-                        selected = mode == tab,
-                        onClick = { vm.selectMode(tab) },
-                        icon = { Icon(icon, contentDescription = tab.title) },
-                        label = { Text(tab.title) }
-                    )
                 }
             }
         }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .background(Color(0xFF0B1020))
-        ) {
-            ModelStatusBanner(
-                modelState = modelState,
-                onDownload = { vm.downloadAndLoadModel() },
-                onClearCache = { vm.clearModelCache() }
+
+        if (vm.visionConfig.configured) showHome() else showSetup(canCancel = false)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        glView?.onResume()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        glView?.onPause()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        cameraExecutor.shutdown()
+    }
+
+    private fun showSetup(canCancel: Boolean) {
+        rootLayout.removeAllViews()
+        glView = null
+        previewView = null
+
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+        }
+
+        val title = TextView(this).apply {
+            text = "WaveGNM — AI Provider Setup"
+            textSize = 22f
+            setTextColor(Color.parseColor("#4CC9F0"))
+        }
+        val subtitle = TextView(this).apply {
+            text = "Custom Provider AI API Key lagayein — isi se Live 3D Face Mirror, Photo/Video Reconstruction aur 3D Avatar banega."
+            textSize = 13f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding(0, dp(6), 0, dp(16))
+        }
+
+        val providers = VisionConfig.Provider.entries
+        val existing = vm.visionConfig.load()
+        val spinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                providers.map { it.label }
             )
+            setBackgroundColor(Color.parseColor("#131B33"))
+            existing?.let { setSelection(providers.indexOf(it.provider).coerceAtLeast(0)) }
+        }
 
-            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                val isWide = maxWidth >= 600.dp
+        val keyInput = makeInput("Paste API Key (AIza..., sk-..., gsk_..., sk-or-...)", existing?.apiKey.orEmpty(), isPassword = true)
+        val urlInput = makeInput("Base URL (optional for Auto/Preset)", existing?.baseUrl.orEmpty())
+        val modelInput = makeInput("Model Name (e.g. gemini-2.5-flash, gpt-4o-mini)", existing?.model.orEmpty())
 
-                val viewport: @Composable (Modifier) -> Unit = { mod ->
-                    Box(
-                        modifier = mod
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color(0xFF0E162B))
-                    ) {
-                        AndroidView(
-                            modifier = Modifier.fillMaxSize(),
-                            factory = { ctx ->
-                                GnmGlSurfaceView(ctx, glRenderer).also { glSurfaceView = it }
-                            }
-                        )
+        statusLabel = TextView(this).apply {
+            text = "API Key required"
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, dp(10), 0, dp(10))
+        }
 
-                        Row(
-                            modifier = Modifier
-                                .align(Alignment.TopStart)
-                                .padding(8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            RenderMode.entries.forEach { rm ->
-                                FilterChip(
-                                    selected = headState.renderMode == rm,
-                                    onClick = { vm.setRenderMode(rm) },
-                                    label = { Text(rm.label, fontSize = 11.sp) }
-                                )
-                            }
-                        }
+        val saveBtn = makeButton("Save & Test AI Key", "#4CC9F0", "#0B1020") {
+            val prov = providers[spinner.selectedItemPosition]
+            val key = keyInput.text.toString().trim()
+            if (key.isEmpty()) {
+                statusLabel.text = "Please enter a valid AI API key!"
+                return@makeButton
+            }
+            vm.testAndSaveProvider(
+                provider = prov,
+                apiKey = key,
+                baseUrl = urlInput.text.toString(),
+                model = modelInput.text.toString()
+            ) { res ->
+                res.onSuccess {
+                    Toast.makeText(this, "Connected: $it", Toast.LENGTH_SHORT).show()
+                    showHome()
+                }.onFailure { err ->
+                    statusLabel.text = "Connection failed: ${err.localizedMessage}"
+                }
+            }
+        }
 
-                        FilledTonalIconButton(
-                            onClick = {
-                                vm.exportCurrentMeshObjAsync { intent ->
-                                    intent?.let {
-                                        context.startActivity(
-                                            Intent.createChooser(it, "Export GNM 3D Mesh (.obj)")
-                                        )
-                                    }
-                                }
-                            },
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(8.dp)
-                        ) {
-                            Icon(Icons.Default.Share, contentDescription = "Export 3D OBJ")
-                        }
+        val saveWithoutTestBtn = makeButton("Save Key & Continue", "#1E293B", "#F1F5F9") {
+            val prov = providers[spinner.selectedItemPosition]
+            val key = keyInput.text.toString().trim()
+            if (key.isEmpty()) {
+                statusLabel.text = "Please enter an API key!"
+                return@makeButton
+            }
+            vm.visionConfig.save(prov, key, urlInput.text.toString(), modelInput.text.toString())
+            showHome()
+        }
 
-                        Text(
-                            text = "Drag to orbit • Pinch to zoom",
-                            fontSize = 11.sp,
-                            color = Color(0xFF94A3B8),
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(6.dp)
-                        )
+        card.addView(title)
+        card.addView(subtitle)
+        card.addView(spinner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        card.addView(keyInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        card.addView(urlInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        card.addView(modelInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        card.addView(statusLabel)
+        card.addView(saveBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
+        card.addView(saveWithoutTestBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
+
+        if (canCancel) {
+            val backBtn = makeButton("Back to 3D Studio", "#0E162B", "#94A3B8") { showHome() }
+            card.addView(backBtn)
+        }
+        scroll.addView(card)
+        rootLayout.addView(scroll, MATCH_PARENT, MATCH_PARENT)
+    }
+
+    private fun showHome() {
+        rootLayout.removeAllViews()
+
+        // 1. Top Header Bar
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(6))
+            setBackgroundColor(Color.parseColor("#131B33"))
+        }
+        val brand = TextView(this).apply {
+            text = "WaveGNM"
+            textSize = 18f
+            setTextColor(Color.parseColor("#F1F5F9"))
+        }
+        val keyBtn = makeButton("AI Key", "#1E293B", "#4CC9F0") { showSetup(canCancel = true) }
+        val resetBtn = makeButton("Reset", "#1E293B", "#F1F5F9") {
+            vm.resetHeadState()
+            glRenderer.orbitYaw = 0f; glRenderer.orbitPitch = 5f; glRenderer.cameraDistance = 2.65f
+        }
+        val objBtn = makeButton("OBJ", "#1E293B", "#F72585") {
+            vm.exportCurrentMeshObjAsync { intent ->
+                intent?.let { startActivity(Intent.createChooser(it, "Export 3D GNM Mesh (.obj)")) }
+            }
+        }
+        topBar.addView(brand, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        topBar.addView(keyBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(6) })
+        topBar.addView(resetBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(6) })
+        topBar.addView(objBtn)
+        rootLayout.addView(topBar, MATCH_PARENT, WRAP_CONTENT)
+
+        // 2. AI Status Strip
+        statusLabel = TextView(this).apply {
+            text = vm.aiStatus.value
+            textSize = 12f
+            setTextColor(Color.parseColor("#4CC9F0"))
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            setBackgroundColor(Color.parseColor("#0E162B"))
+        }
+        rootLayout.addView(statusLabel, MATCH_PARENT, WRAP_CONTENT)
+
+        // 3. Top 3D OpenGL ES GNM Head Viewport (46% height)
+        val glContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0E162B"))
+        }
+        val gView = GnmGlSurfaceView(this, glRenderer).also { glView = it }
+        glContainer.addView(gView, MATCH_PARENT, MATCH_PARENT)
+
+        val renderBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        RenderMode.entries.forEach { rm ->
+            val b = makeButton(rm.label, "#1E293B", "#F1F5F9") { vm.setRenderMode(rm) }
+            renderBar.addView(b, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(6) })
+        }
+        glContainer.addView(renderBar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
+        rootLayout.addView(glContainer, LinearLayout.LayoutParams(MATCH_PARENT, 0, 0.46f))
+
+        // 4. Mode Content Container (44% height)
+        val mContainer = FrameLayout(this).also { modeContainer = it }
+        rootLayout.addView(mContainer, LinearLayout.LayoutParams(MATCH_PARENT, 0, 0.44f))
+
+        // 5. Bottom Mode Tabs
+        val tabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#131B33"))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        WaveGnmMode.entries.forEach { m ->
+            val btn = makeButton(m.title, "#1E293B", "#F1F5F9") {
+                vm.selectMode(m)
+                renderModePanel(m)
+            }
+            tabBar.addView(btn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                marginStart = dp(4); marginEnd = dp(4)
+            })
+        }
+        rootLayout.addView(tabBar, MATCH_PARENT, WRAP_CONTENT)
+
+        renderModePanel(vm.mode.value)
+    }
+
+    private fun renderModePanel(mode: WaveGnmMode) {
+        val container = modeContainer ?: return
+        container.removeAllViews()
+        previewView = null
+        photoPreviewImg = null
+
+        when (mode) {
+            WaveGnmMode.LIVE_CAMERA -> {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                }
+                val pv = PreviewView(this).apply {
+                    scaleType = PreviewView.ScaleType.FIT_CENTER
+                    previewView = this
+                }
+                val controls = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(10), 0, 0, 0)
+                }
+                val startBtn = makeButton("Start AI Mirror", "#4CC9F0", "#0B1020") {
+                    if (vm.toggleLiveAi()) {
+                        (it as Button).text = if (vm.isLiveAiActive.value) "Pause AI Mirror" else "Start AI Mirror"
                     }
                 }
-
-                val controls: @Composable (Modifier) -> Unit = { mod ->
-                    Box(modifier = mod.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                        when (mode) {
-                            WaveGnmMode.LIVE_CAMERA -> LiveCameraPanel(
-                                lastInference = lastInference,
-                                onFrame = { vm.onLiveCameraFrame(it) }
-                            )
-                            WaveGnmMode.RECONSTRUCT -> ReconstructPanel(
-                                vm = vm,
-                                headState = headState,
-                                previewBitmap = reconstructPreview,
-                                lastInference = lastInference,
-                                status = reconstructStatus,
-                                isProcessing = isProcessingMedia
-                            )
-                            WaveGnmMode.AUDIO_WAVE -> AudioWavePanel(
-                                waveFrame = audioWave,
-                                isRunning = isAudioRunning,
-                                onStartMic = { vm.startAudioWave(useMic = true) },
-                                onStartDemo = { vm.startAudioWave(useMic = false) },
-                                onStop = { vm.stopAudioWave() }
-                            )
-                        }
-                    }
+                val switchCamBtn = makeButton("Switch Camera", "#1E293B", "#F1F5F9") {
+                    useFrontCamera = !useFrontCamera
+                    startCameraPreview()
                 }
+                val fpsNote = TextView(this).apply {
+                    text = "Face saamne rakhein — AI aapke face ko upar 3D Avatar mein mirror karega."
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    setPadding(0, dp(8), 0, 0)
+                }
+                controls.addView(startBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
+                controls.addView(switchCamBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                controls.addView(fpsNote)
 
-                if (isWide) {
-                    Row(modifier = Modifier.fillMaxSize()) {
-                        viewport(Modifier.weight(1f).fillMaxHeight())
-                        controls(Modifier.weight(1f).fillMaxHeight())
-                    }
+                row.addView(pv, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                row.addView(controls, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                container.addView(row, MATCH_PARENT, MATCH_PARENT)
+
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                    startCameraPreview()
                 } else {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        viewport(Modifier.fillMaxWidth().weight(0.48f))
-                        controls(Modifier.fillMaxWidth().weight(0.52f))
+                    cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                }
+            }
+
+            WaveGnmMode.RECONSTRUCT -> {
+                val scroll = ScrollView(this)
+                val col = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                }
+                val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                val photoBtn = makeButton("Pick Photo (AI)", "#4CC9F0", "#0B1020") { photoPicker.launch("image/*") }
+                val videoBtn = makeButton("Pick Video (AI)", "#1E293B", "#F1F5F9") { videoPicker.launch("video/*") }
+                btnRow.addView(photoBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+                btnRow.addView(videoBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                col.addView(btnRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
+
+                val img = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    visibility = View.GONE
+                    photoPreviewImg = this
+                }
+                col.addView(img, LinearLayout.LayoutParams(MATCH_PARENT, dp(110)).apply { bottomMargin = dp(8) })
+
+                col.addView(makeSlider("Face Width", -1f, 1f) { v -> vm.updateIdentity { it.copy(faceWidth = v) } })
+                col.addView(makeSlider("Jaw Width", -1f, 1f) { v -> vm.updateIdentity { it.copy(jawWidth = v) } })
+                col.addView(makeSlider("Jaw Open", 0f, 1f) { v -> vm.updateExpression { it.copy(jawOpen = v) } })
+                col.addView(makeSlider("Smile", 0f, 1f) { v -> vm.updateExpression { it.copy(mouthSmile = v) } })
+                col.addView(makeSlider("Tongue Out", 0f, 1f) { v -> vm.updateExpression { it.copy(tongueOut = v) } })
+
+                scroll.addView(col)
+                container.addView(scroll, MATCH_PARENT, MATCH_PARENT)
+            }
+
+            WaveGnmMode.AUDIO_WAVE -> {
+                val col = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), dp(12), dp(12), dp(12))
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val info = TextView(this).apply {
+                    text = "Wave Talk: Mic speech-band (450–1200 Hz) se 3D Head ke jaw, lips aur tongue animate honge."
+                    textSize = 13f
+                    setTextColor(Color.parseColor("#CBD5E1"))
+                    setPadding(0, 0, 0, dp(12))
+                }
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                val micBtn = makeButton("Live Mic", "#F72585", "#FFFFFF") {
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        vm.startAudioWave(useMic = true)
+                    } else {
+                        micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 }
+                val demoBtn = makeButton("Demo Wave", "#4CC9F0", "#0B1020") { vm.startAudioWave(useMic = false) }
+                val stopBtn = makeButton("Stop", "#1E293B", "#F1F5F9") { vm.stopAudioWave() }
+                row.addView(micBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+                row.addView(demoBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+                row.addView(stopBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+
+                col.addView(info)
+                col.addView(row)
+                container.addView(col, MATCH_PARENT, MATCH_PARENT)
             }
         }
     }
 
-    if (showPrivacyDialog) {
-        AlertDialog(
-            onDismissRequest = { showPrivacyDialog = false },
-            title = { Text("WaveGNM — Privacy & Open Source") },
-            text = {
-                Text(
-                    "• 100% On-Device Processing: Camera frames, photos, videos, and microphone audio never leave your device.\n" +
-                    "• Real google/GNM v4 Head: Uses the 17,821-vertex GNM Head mesh + Android FaceDetector + GLR edge_xxs landmarks (Apache 2.0).\n" +
-                    "• No Account / No Tracking: Zero analytics, zero cloud uploads."
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { showPrivacyDialog = false }) { Text("OK") }
-            }
-        )
-    }
-}
+    private fun startCameraPreview() {
+        val pv = previewView ?: return
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            try {
+                val provider = future.get()
+                val preview = Preview.Builder().build().also { it.surfaceProvider = pv.surfaceProvider }
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .build()
 
-@Composable
-private fun ModelStatusBanner(
-    modelState: ModelDownloadState,
-    onDownload: () -> Unit,
-    onClearCache: () -> Unit
-) {
-    Surface(
-        color = Color(0xFF131B33),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        when (modelState) {
-            is ModelDownloadState.NotDownloaded -> {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        "OS FaceDetector active • Download GLR 729-pt (33 MB)",
-                        fontSize = 12.sp,
-                        color = Color(0xFFCBD5E1),
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = onDownload) { Text("Download GLR") }
-                }
-            }
-            is ModelDownloadState.Downloading -> {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                    Text(
-                        "Downloading google/glr-v4 edge_xxs (${String.format("%.1f", modelState.bytesReadMb)} MB)...",
-                        fontSize = 12.sp,
-                        color = Color(0xFF4CC9F0)
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    LinearProgressIndicator(
-                        progress = { modelState.progress },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-            is ModelDownloadState.Ready -> {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                        Icon(
-                            Icons.Default.CheckCircle,
-                            contentDescription = null,
-                            tint = Color(0xFF4ADE80),
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            "GLR edge_xxs Ready (729 pts • #${modelState.sha256Short})",
-                            fontSize = 12.sp,
-                            color = Color(0xFF4ADE80)
-                        )
+                analysis.setAnalyzer(cameraExecutor) { proxy ->
+                    val raw = proxy.toBitmap()
+                    val rot = proxy.imageInfo.rotationDegrees.toFloat()
+                    val m = Matrix().apply {
+                        postRotate(rot)
+                        if (useFrontCamera) postScale(-1f, 1f)
                     }
-                    TextButton(onClick = onClearCache) {
-                        Text("Clear", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                    val oriented = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+                    if (raw !== oriented) raw.recycle()
+                    try {
+                        vm.onCameraFrame(oriented)
+                    } finally {
+                        oriented.recycle()
                     }
+                    proxy.close()
                 }
+
+                val hasFront = provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)
+                val hasBack = provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)
+                val selector = when {
+                    useFrontCamera && hasFront -> CameraSelector.DEFAULT_FRONT_CAMERA
+                    hasBack -> CameraSelector.DEFAULT_BACK_CAMERA
+                    hasFront -> CameraSelector.DEFAULT_FRONT_CAMERA
+                    else -> throw IllegalStateException("No camera found")
+                }
+                provider.unbindAll()
+                provider.bindToLifecycle(this, selector, preview, analysis)
+            } catch (e: Exception) {
+                statusLabel.text = "Camera error: ${e.localizedMessage}"
             }
-            is ModelDownloadState.Error -> {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "Download error: ${modelState.message}",
-                        fontSize = 12.sp,
-                        color = Color(0xFFF87171),
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = onDownload) { Text("Retry") }
-                }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun makeInput(hintText: String, initial: String, isPassword: Boolean = false): EditText =
+        EditText(this).apply {
+            hint = hintText
+            setText(initial)
+            setTextColor(Color.parseColor("#F1F5F9"))
+            setHintTextColor(Color.parseColor("#64748B"))
+            setBackgroundColor(Color.parseColor("#131B33"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            if (isPassword) {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             }
         }
-    }
-}
 
-private fun openAppSettings(context: Context) {
-    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-        data = Uri.fromParts("package", context.packageName, null)
-    }
-    context.startActivity(intent)
-}
-
-@Composable
-private fun LiveCameraPanel(
-    lastInference: LandmarkInferenceResult?,
-    onFrame: (Bitmap) -> Unit
-) {
-    val context = LocalContext.current
-    var hasCameraPerm by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
-        )
-    }
-    var permanentlyDenied by remember { mutableStateOf(false) }
-
-    val launcher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        hasCameraPerm = granted
-        if (!granted && context is Activity) {
-            permanentlyDenied = !ActivityCompat.shouldShowRequestPermissionRationale(
-                context, Manifest.permission.CAMERA
-            )
+    private fun makeButton(label: String, bgHex: String, fgHex: String, onClick: (View) -> Unit): Button =
+        Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(Color.parseColor(fgHex))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(bgHex))
+                cornerRadius = dp(10).toFloat()
+            }
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setOnClickListener(onClick)
         }
-    }
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF131B33)),
-        modifier = Modifier.fillMaxSize()
-    ) {
-        if (!hasCameraPerm) {
-            Column(
-                modifier = Modifier.fillMaxSize().padding(16.dp),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text("Camera permission is needed for Live 3D GNM Face Tracking.")
-                Spacer(Modifier.height(10.dp))
-                if (permanentlyDenied) {
-                    Button(onClick = { openAppSettings(context) }) { Text("Open App Settings") }
-                } else {
-                    Button(onClick = { launcher.launch(Manifest.permission.CAMERA) }) {
-                        Text("Enable Camera")
-                    }
-                }
-            }
-        } else {
-            Row(modifier = Modifier.fillMaxSize().padding(8.dp)) {
-                CameraPreviewWithLandmarks(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(12.dp)),
-                    lastInference = lastInference,
-                    onFrameBitmap = onFrame
-                )
-                Spacer(Modifier.width(10.dp))
-                Column(
-                    modifier = Modifier.weight(1f).fillMaxHeight(),
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Text("Live Telemetry", fontWeight = FontWeight.SemiBold, color = Color(0xFF4CC9F0))
-                    Spacer(Modifier.height(6.dp))
-                    val modeText = if (lastInference?.usingTflite == true) "GLR (729 pts)" else "OS FaceDetector"
-                    Text("Engine: $modeText", fontSize = 11.sp)
-                    Text("Yaw/Pitch/Roll: ${String.format("%.0f", lastInference?.pose?.yawDeg ?: 0f)}° / ${String.format("%.0f", lastInference?.pose?.pitchDeg ?: 0f)}° / ${String.format("%.0f", lastInference?.pose?.rollDeg ?: 0f)}°", fontSize = 11.sp)
-                    Text("Jaw / Smile: ${String.format("%.2f", lastInference?.expression?.jawOpen ?: 0f)} / ${String.format("%.2f", lastInference?.expression?.mouthSmile ?: 0f)}", fontSize = 11.sp)
-                    Text("Blink L/R: ${String.format("%.2f", lastInference?.expression?.eyeBlinkLeft ?: 0f)} / ${String.format("%.2f", lastInference?.expression?.eyeBlinkRight ?: 0f)}", fontSize = 11.sp)
-                }
-            }
+    private fun makeSlider(label: String, min: Float, max: Float, onValue: (Float) -> Unit): View {
+        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val tv = TextView(this).apply {
+            text = label
+            textSize = 12f
+            setTextColor(Color.parseColor("#CBD5E1"))
         }
-    }
-}
-
-@Composable
-private fun ReconstructPanel(
-    vm: WaveGnmViewModel,
-    headState: com.wavegnm.app.model.GnmHeadState,
-    previewBitmap: Bitmap?,
-    lastInference: LandmarkInferenceResult?,
-    status: String,
-    isProcessing: Boolean
-) {
-    val photoPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.GetContent()
-    ) { uri -> uri?.let { vm.reconstructFromPhoto(it) } }
-
-    val videoPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.GetContent()
-    ) { uri -> uri?.let { vm.reconstructFromVideo(it) } }
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF131B33)),
-        modifier = Modifier.fillMaxSize()
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(12.dp)
-                .verticalScroll(rememberScrollState())
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = { photoPicker.launch("image/*") },
-                    enabled = !isProcessing,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Default.Image, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Pick Photo")
+        val seek = SeekBar(this).apply {
+            this.max = 100
+            progress = ((0f - min) / (max - min) * 100).toInt().coerceIn(0, 100)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) onValue(min + (p / 100f) * (max - min))
                 }
-                OutlinedButton(
-                    onClick = { videoPicker.launch("video/*") },
-                    enabled = !isProcessing,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Default.Videocam, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Pick Video")
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-            if (isProcessing) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(6.dp))
-            }
-            Text(status, fontSize = 12.sp, color = Color(0xFF94A3B8))
-
-            if (previewBitmap != null) {
-                Spacer(Modifier.height(8.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(140.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xFF0B1020))
-                ) {
-                    Image(
-                        bitmap = previewBitmap.asImageBitmap(),
-                        contentDescription = "Picked Media Preview",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    if (lastInference != null && lastInference.numLandmarks > 0) {
-                        val bmpAspect = previewBitmap.width.toFloat() / previewBitmap.height.coerceAtLeast(1)
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val viewAspect = size.width / size.height.coerceAtLeast(1f)
-                            val drawW = if (viewAspect > bmpAspect) size.height * bmpAspect else size.width
-                            val drawH = if (viewAspect > bmpAspect) size.height else size.width / bmpAspect.coerceAtLeast(0.1f)
-                            val ox = (size.width - drawW) * 0.5f
-                            val oy = (size.height - drawH) * 0.5f
-                            val pts = lastInference.landmarksNormalized
-                            for (i in 0 until lastInference.numLandmarks) {
-                                drawCircle(
-                                    color = Color(0xFF4CC9F0),
-                                    radius = 2f,
-                                    center = Offset(ox + pts[i * 2] * drawW, oy + pts[i * 2 + 1] * drawH)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-            ParamSlider("Identity: Face Width", headState.identity.faceWidth, -1f..1f) { v ->
-                vm.updateIdentity { it.copy(faceWidth = v) }
-            }
-            ParamSlider("Identity: Jaw Width", headState.identity.jawWidth, -1f..1f) { v ->
-                vm.updateIdentity { it.copy(jawWidth = v) }
-            }
-            ParamSlider("Identity: Nose", headState.identity.noseProminence, -1f..1f) { v ->
-                vm.updateIdentity { it.copy(noseProminence = v) }
-            }
-            ParamSlider("Expression: Jaw Open", headState.expression.jawOpen, 0f..1f) { v ->
-                vm.updateExpression { it.copy(jawOpen = v) }
-            }
-            ParamSlider("Expression: Smile", headState.expression.mouthSmile, 0f..1f) { v ->
-                vm.updateExpression { it.copy(mouthSmile = v) }
-            }
-            ParamSlider("Expression: Tongue Out", headState.expression.tongueOut, 0f..1f) { v ->
-                vm.updateExpression { it.copy(tongueOut = v) }
-            }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
         }
-    }
-}
-
-@Composable
-private fun ParamSlider(
-    label: String,
-    value: Float,
-    range: ClosedFloatingPointRange<Float>,
-    onChange: (Float) -> Unit
-) {
-    Column {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(label, fontSize = 12.sp)
-            Text(String.format("%.2f", value), fontSize = 12.sp, color = Color(0xFF4CC9F0))
-        }
-        Slider(value = value, onValueChange = onChange, valueRange = range)
-    }
-}
-
-@Composable
-private fun AudioWavePanel(
-    waveFrame: com.wavegnm.app.gnm.AudioWaveFrame,
-    isRunning: Boolean,
-    onStartMic: () -> Unit,
-    onStartDemo: () -> Unit,
-    onStop: () -> Unit
-) {
-    val context = LocalContext.current
-    var hasMicPerm by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
-        )
-    }
-    var permanentlyDenied by remember { mutableStateOf(false) }
-
-    val micLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        hasMicPerm = granted
-        if (granted) {
-            onStartMic()
-        } else if (context is Activity) {
-            permanentlyDenied = !ActivityCompat.shouldShowRequestPermissionRationale(
-                context, Manifest.permission.RECORD_AUDIO
-            )
-        }
+        wrap.addView(tv)
+        wrap.addView(seek)
+        return wrap
     }
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF131B33)),
-        modifier = Modifier.fillMaxSize()
-    ) {
-        Column(
-            modifier = Modifier.fillMaxSize().padding(12.dp),
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "Wave Talk — Audio Articulation",
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color(0xFFF72585)
-                )
-                if (isRunning) {
-                    Text(
-                        if (waveFrame.isSpeechActive) "Speech Active" else "Noise Gated",
-                        fontSize = 11.sp,
-                        color = if (waveFrame.isSpeechActive) Color(0xFF4ADE80) else Color(0xFF94A3B8)
-                    )
-                }
-            }
-
-            Canvas(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(90.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF0B1020))
-                    .padding(8.dp)
-            ) {
-                val bars = waveFrame.waveform
-                val barW = size.width / (bars.size * 1.5f)
-                val gap = barW * 0.5f
-                bars.forEachIndexed { idx, amp ->
-                    val h = (amp * size.height).coerceAtLeast(4f)
-                    val x = idx * (barW + gap)
-                    val y = (size.height - h) * 0.5f
-                    drawRoundRect(
-                        color = if (waveFrame.isLiveMic) Color(0xFF4CC9F0) else Color(0xFFF72585),
-                        topLeft = Offset(x, y),
-                        size = Size(barW, h),
-                        cornerRadius = CornerRadius(4f, 4f)
-                    )
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (permanentlyDenied && !hasMicPerm) {
-                    Button(
-                        onClick = { openAppSettings(context) },
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Mic Settings") }
-                } else {
-                    Button(
-                        onClick = {
-                            if (hasMicPerm) onStartMic()
-                            else micLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.Mic, contentDescription = null)
-                        Spacer(Modifier.width(4.dp))
-                        Text("Live Mic")
-                    }
-                }
-                OutlinedButton(
-                    onClick = onStartDemo,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null)
-                    Spacer(Modifier.width(4.dp))
-                    Text("Demo Wave")
-                }
-                if (isRunning) {
-                    FilledTonalButton(onClick = onStop) {
-                        Icon(Icons.Default.Stop, contentDescription = "Stop")
-                    }
-                }
-            }
-        }
-    }
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 }

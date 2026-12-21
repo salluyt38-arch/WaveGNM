@@ -12,10 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.wavegnm.app.gl.GnmHeadMeshGenerator
 import com.wavegnm.app.gnm.AudioWaveDriver
 import com.wavegnm.app.gnm.AudioWaveFrame
-import com.wavegnm.app.gnm.GnmLandmarkEngine
-import com.wavegnm.app.gnm.GnmModelManager
-import com.wavegnm.app.gnm.LandmarkInferenceResult
-import com.wavegnm.app.gnm.ModelDownloadState
+import com.wavegnm.app.gnm.GnmAiEngine
 import com.wavegnm.app.model.GnmExpressionParams
 import com.wavegnm.app.model.GnmHeadState
 import com.wavegnm.app.model.GnmIdentityParams
@@ -23,10 +20,13 @@ import com.wavegnm.app.model.GnmPoseParams
 import com.wavegnm.app.model.RenderMode
 import com.wavegnm.app.model.WaveGnmMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -34,245 +34,272 @@ import kotlin.math.max
 
 class WaveGnmViewModel(application: Application) : AndroidViewModel(application) {
 
+    val visionConfig = VisionConfig(application)
     val meshGenerator = GnmHeadMeshGenerator()
-    private val modelManager = GnmModelManager(application)
-    private val landmarkEngine = GnmLandmarkEngine()
     private val audioWaveDriver = AudioWaveDriver()
 
-    val modelState: StateFlow<ModelDownloadState> = modelManager.state
     val audioWaveFrame: StateFlow<AudioWaveFrame> = audioWaveDriver.waveFrame
 
     private val _mode = MutableStateFlow(WaveGnmMode.LIVE_CAMERA)
     val mode: StateFlow<WaveGnmMode> = _mode.asStateFlow()
 
+    // Target state from AI / Audio / Sliders; renderedState smoothly lerps toward it
+    private val _targetState = MutableStateFlow(GnmHeadState())
     private val _headState = MutableStateFlow(GnmHeadState())
     val headState: StateFlow<GnmHeadState> = _headState.asStateFlow()
 
-    private val _lastInference = MutableStateFlow<LandmarkInferenceResult?>(null)
-    val lastInference: StateFlow<LandmarkInferenceResult?> = _lastInference.asStateFlow()
+    private val _aiStatus = MutableStateFlow(
+        if (visionConfig.configured) "AI Ready (${visionConfig.load()?.effectiveProvider?.label})"
+        else "API Key required to run 3D AI"
+    )
+    val aiStatus: StateFlow<String> = _aiStatus.asStateFlow()
+
+    private val _isLiveAiActive = MutableStateFlow(false)
+    val isLiveAiActive: StateFlow<Boolean> = _isLiveAiActive.asStateFlow()
+
+    private val _isProcessing = MutableStateFlow(false)
+    val isProcessing: StateFlow<Boolean> = _isProcessing.asStateFlow()
 
     private val _reconstructPreview = MutableStateFlow<Bitmap?>(null)
     val reconstructPreview: StateFlow<Bitmap?> = _reconstructPreview.asStateFlow()
 
-    private val _reconstructStatus = MutableStateFlow("Pick a photo or video to reconstruct a 3D GNM Head.")
-    val reconstructStatus: StateFlow<String> = _reconstructStatus.asStateFlow()
-
-    private val _isProcessingMedia = MutableStateFlow(false)
-    val isProcessingMedia: StateFlow<Boolean> = _isProcessingMedia.asStateFlow()
-
     private val _isAudioRunning = MutableStateFlow(false)
     val isAudioRunning: StateFlow<Boolean> = _isAudioRunning.asStateFlow()
+
+    var liveIntervalMs: Long = 1000L
+    private var lastAiCallMs: Long = 0L
+    @Volatile
+    private var aiInFlight = false
+    private var smoothJob: Job? = null
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
             if (meshGenerator.loadFromAssets(getApplication())) {
-                // Trigger a state refresh so GL renderer picks up the real 17.8K GNM mesh
                 _headState.update { it.copy() }
             }
-            modelManager.getModelFileOrNull()?.let { file ->
-                landmarkEngine.loadModel(file, modelManager.getMetadataFileOrNull())
+        }
+        // 30 FPS smooth interpolation toward _targetState for fluid 3D avatar mirror
+        smoothJob = viewModelScope.launch(Dispatchers.Default) {
+            while (isActive) {
+                val cur = _headState.value
+                val tgt = _targetState.value
+                val a = 0.25f
+                val next = GnmHeadState(
+                    identity = GnmIdentityParams(
+                        faceWidth = lerp(cur.identity.faceWidth, tgt.identity.faceWidth, a),
+                        jawWidth = lerp(cur.identity.jawWidth, tgt.identity.jawWidth, a),
+                        noseProminence = lerp(cur.identity.noseProminence, tgt.identity.noseProminence, a),
+                        browRidge = lerp(cur.identity.browRidge, tgt.identity.browRidge, a),
+                        faceLength = lerp(cur.identity.faceLength, tgt.identity.faceLength, a)
+                    ),
+                    expression = GnmExpressionParams(
+                        jawOpen = lerp(cur.expression.jawOpen, tgt.expression.jawOpen, a),
+                        mouthSmile = lerp(cur.expression.mouthSmile, tgt.expression.mouthSmile, a),
+                        mouthFunnel = lerp(cur.expression.mouthFunnel, tgt.expression.mouthFunnel, a),
+                        browRaise = lerp(cur.expression.browRaise, tgt.expression.browRaise, a),
+                        eyeBlinkLeft = lerp(cur.expression.eyeBlinkLeft, tgt.expression.eyeBlinkLeft, a),
+                        eyeBlinkRight = lerp(cur.expression.eyeBlinkRight, tgt.expression.eyeBlinkRight, a),
+                        tongueOut = lerp(cur.expression.tongueOut, tgt.expression.tongueOut, a)
+                    ),
+                    pose = GnmPoseParams(
+                        yawDeg = lerp(cur.pose.yawDeg, tgt.pose.yawDeg, a),
+                        pitchDeg = lerp(cur.pose.pitchDeg, tgt.pose.pitchDeg, a),
+                        rollDeg = lerp(cur.pose.rollDeg, tgt.pose.rollDeg, a),
+                        gazeYawDeg = lerp(cur.pose.gazeYawDeg, tgt.pose.gazeYawDeg, a),
+                        gazePitchDeg = lerp(cur.pose.gazePitchDeg, tgt.pose.gazePitchDeg, a)
+                    ),
+                    renderMode = tgt.renderMode
+                )
+                _headState.value = next
+                delay(33L)
             }
         }
         viewModelScope.launch {
             audioWaveDriver.waveFrame.collect { frame ->
                 if (_mode.value == WaveGnmMode.AUDIO_WAVE && _isAudioRunning.value) {
-                    _headState.update {
-                        it.copy(expression = frame.expression, pose = frame.pose)
-                    }
+                    _targetState.update { it.copy(expression = frame.expression, pose = frame.pose) }
                 }
             }
         }
     }
 
+    private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
     fun selectMode(newMode: WaveGnmMode) {
-        if (newMode != WaveGnmMode.AUDIO_WAVE && _isAudioRunning.value) {
-            stopAudioWave()
-        }
+        if (newMode != WaveGnmMode.AUDIO_WAVE && _isAudioRunning.value) stopAudioWave()
+        if (newMode != WaveGnmMode.LIVE_CAMERA && _isLiveAiActive.value) _isLiveAiActive.value = false
         _mode.value = newMode
     }
 
-    fun setRenderMode(renderMode: RenderMode) {
-        _headState.update { it.copy(renderMode = renderMode) }
+    fun setRenderMode(rm: RenderMode) {
+        _targetState.update { it.copy(renderMode = rm) }
+        _headState.update { it.copy(renderMode = rm) }
     }
 
     fun updateIdentity(transform: (GnmIdentityParams) -> GnmIdentityParams) {
-        _headState.update { it.copy(identity = transform(it.identity)) }
+        _targetState.update { it.copy(identity = transform(it.identity)) }
     }
 
     fun updateExpression(transform: (GnmExpressionParams) -> GnmExpressionParams) {
-        _headState.update { it.copy(expression = transform(it.expression)) }
+        _targetState.update { it.copy(expression = transform(it.expression)) }
     }
 
     fun resetHeadState() {
-        _headState.update { GnmHeadState(renderMode = it.renderMode) }
+        val rm = _targetState.value.renderMode
+        _targetState.value = GnmHeadState(renderMode = rm)
+        _headState.value = GnmHeadState(renderMode = rm)
     }
 
-    fun downloadAndLoadModel() {
+    fun toggleLiveAi(): Boolean {
+        if (!visionConfig.configured) {
+            _aiStatus.value = "Configure your AI API Key first!"
+            return false
+        }
+        val next = !_isLiveAiActive.value
+        _isLiveAiActive.value = next
+        _aiStatus.value = if (next) "Live AI Mirror active..." else "Live AI Mirror paused"
+        return true
+    }
+
+    fun testAndSaveProvider(
+        provider: VisionConfig.Provider,
+        apiKey: String,
+        baseUrl: String,
+        model: String,
+        onDone: (Result<String>) -> Unit
+    ) {
+        visionConfig.save(provider, apiKey, baseUrl, model)
+        val settings = visionConfig.load()
+        if (settings == null) {
+            onDone(Result.failure(IllegalArgumentException("API Key cannot be empty")))
+            return
+        }
         viewModelScope.launch {
-            modelManager.downloadGlrEdgeModel()
-            val file = modelManager.getModelFileOrNull()
-            if (file != null) {
-                withContext(Dispatchers.IO) {
-                    landmarkEngine.loadModel(file, modelManager.getMetadataFileOrNull())
+            _isProcessing.value = true
+            _aiStatus.value = "Testing ${settings.effectiveProvider.label}..."
+            val res = withContext(Dispatchers.IO) { GnmAiEngine(settings).testConnection() }
+            _isProcessing.value = false
+            res.onSuccess { _aiStatus.value = it }
+                .onFailure { _aiStatus.value = "API Error: ${it.localizedMessage}" }
+            onDone(res)
+        }
+    }
+
+    fun onCameraFrame(bitmap: Bitmap) {
+        if (_mode.value != WaveGnmMode.LIVE_CAMERA || !_isLiveAiActive.value) return
+        val settings = visionConfig.load() ?: return
+        val now = System.currentTimeMillis()
+        if (aiInFlight || now - lastAiCallMs < liveIntervalMs) return
+
+        aiInFlight = true
+        lastAiCallMs = now
+        val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val res = GnmAiEngine(settings).analyzeFaceBitmap(copy, _targetState.value.renderMode)
+                res.onSuccess { out ->
+                    _targetState.value = out.headState
+                    _aiStatus.value = out.summary
+                }.onFailure { err ->
+                    _aiStatus.value = "AI Error: ${err.localizedMessage?.take(80)}"
                 }
+            } finally {
+                copy.recycle()
+                aiInFlight = false
             }
         }
     }
 
-    fun clearModelCache() {
-        viewModelScope.launch {
-            landmarkEngine.close()
-            modelManager.clearCache()
-        }
-    }
-
-    fun onLiveCameraFrame(bitmap: Bitmap) {
-        if (_mode.value != WaveGnmMode.LIVE_CAMERA) return
-        val result = landmarkEngine.infer(bitmap)
-        _lastInference.value = result
-        _headState.update { current ->
-            val a = 0.45f
-            current.copy(
-                expression = current.expression.copy(
-                    jawOpen = current.expression.jawOpen * (1 - a) + result.expression.jawOpen * a,
-                    mouthSmile = current.expression.mouthSmile * (1 - a) + result.expression.mouthSmile * a,
-                    browRaise = current.expression.browRaise * (1 - a) + result.expression.browRaise * a,
-                    eyeBlinkLeft = current.expression.eyeBlinkLeft * (1 - a) + result.expression.eyeBlinkLeft * a,
-                    eyeBlinkRight = current.expression.eyeBlinkRight * (1 - a) + result.expression.eyeBlinkRight * a
-                ),
-                pose = GnmPoseParams(
-                    yawDeg = current.pose.yawDeg * (1 - a) + result.pose.yawDeg * a,
-                    pitchDeg = current.pose.pitchDeg * (1 - a) + result.pose.pitchDeg * a,
-                    rollDeg = current.pose.rollDeg * (1 - a) + result.pose.rollDeg * a
-                )
-            )
-        }
-    }
-
-    private fun decodeDownsampledBitmap(uri: Uri, maxDim: Int = 1080): Bitmap {
-        val ctx = getApplication<Application>()
-        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        ctx.contentResolver.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it, null, boundsOpts)
-        }
-        var sampleSize = 1
-        val largest = max(boundsOpts.outWidth, boundsOpts.outHeight)
-        while (largest / sampleSize > maxDim) {
-            sampleSize *= 2
-        }
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        return ctx.contentResolver.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it, null, decodeOpts)
-        } ?: throw IllegalStateException("Could not decode image")
-    }
-
     fun reconstructFromPhoto(uri: Uri) {
+        val settings = visionConfig.load()
+        if (settings == null) {
+            _aiStatus.value = "API Key required! Open AI Key setup."
+            return
+        }
         viewModelScope.launch {
-            _isProcessingMedia.value = true
-            _reconstructStatus.value = "Running ML Kit + GNM reconstruction on photo..."
+            _isProcessing.value = true
+            _aiStatus.value = "Analyzing photo via ${settings.effectiveProvider.label}..."
             try {
-                val (bmp, result) = withContext(Dispatchers.IO) {
-                    val decoded = decodeDownsampledBitmap(uri, maxDim = 1080)
-                    val res = landmarkEngine.infer(decoded)
-                    decoded to res
+                val (bmp, res) = withContext(Dispatchers.IO) {
+                    val decoded = decodeDownsampledBitmap(uri, maxDim = 768)
+                    val out = GnmAiEngine(settings).analyzeFaceBitmap(decoded, _targetState.value.renderMode)
+                    decoded to out
                 }
+                val old = _reconstructPreview.value
                 _reconstructPreview.value = bmp
-                _lastInference.value = result
-                _headState.update {
-                    it.copy(
-                        identity = result.identity,
-                        expression = result.expression,
-                        pose = result.pose
-                    )
-                }
-                _reconstructStatus.value = when {
-                    result.usingTflite -> "Fitted 3D GNM Head using ${result.numLandmarks} GLR + ML Kit landmarks."
-                    result.faceDetected -> "Fitted with ML Kit (${result.numLandmarks} pts). Download GLR 33MB for 729 pts."
-                    else -> "No face detected in photo. Try a clearer front portrait."
+                if (old != null && old !== bmp && !old.isRecycled) old.recycle()
+
+                res.onSuccess { out ->
+                    _targetState.value = out.headState
+                    _aiStatus.value = out.summary
+                }.onFailure { err ->
+                    _aiStatus.value = "AI Error: ${err.localizedMessage}"
                 }
             } catch (e: Exception) {
-                _reconstructStatus.value = "Photo error: ${e.localizedMessage}"
+                _aiStatus.value = "Photo error: ${e.localizedMessage}"
             } finally {
-                _isProcessingMedia.value = false
+                _isProcessing.value = false
             }
         }
     }
 
     fun reconstructFromVideo(uri: Uri) {
+        val settings = visionConfig.load()
+        if (settings == null) {
+            _aiStatus.value = "API Key required! Open AI Key setup."
+            return
+        }
         viewModelScope.launch {
-            _isProcessingMedia.value = true
-            _reconstructStatus.value = "Sampling video frames for shared GNM identity + peak expression..."
+            _isProcessing.value = true
+            _aiStatus.value = "Extracting video frame for ${settings.effectiveProvider.label}..."
             try {
-                val (previewBmp, finalRes) = withContext(Dispatchers.IO) {
+                val (bmp, res) = withContext(Dispatchers.IO) {
                     val ctx = getApplication<Application>()
                     val retriever = MediaMetadataRetriever()
                     try {
                         retriever.setDataSource(ctx, uri)
-                        val durationMs = retriever.extractMetadata(
-                            MediaMetadataRetriever.METADATA_KEY_DURATION
-                        )?.toLongOrNull()?.coerceAtLeast(500L) ?: 2000L
-
-                        val sampleCount = 6
-                        var decodedCount = 0
-                        var sumWidth = 0f
-                        var peakRes: LandmarkInferenceResult? = null
-                        var peakScore = -1f
-                        var peakFrame: Bitmap? = null
-
-                        for (i in 0 until sampleCount) {
-                            val timeUs = (durationMs * 1000L * i) / sampleCount
-                            val frame = retriever.getFrameAtTime(
-                                timeUs,
-                                MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                            )
-                            if (frame != null) {
-                                val res = landmarkEngine.infer(frame)
-                                sumWidth += res.identity.faceWidth
-                                decodedCount++
-                                val exprScore = res.expression.jawOpen + res.expression.mouthSmile +
-                                    (if (res.faceDetected) 0.5f else 0f)
-                                if (exprScore > peakScore || peakRes == null) {
-                                    peakScore = exprScore
-                                    peakRes = res
-                                    peakFrame?.recycle()
-                                    peakFrame = frame.copy(Bitmap.Config.ARGB_8888, false)
-                                }
-                                frame.recycle()
-                            }
-                        }
-                        val base = peakRes ?: throw IllegalStateException("No frames decoded from video")
-                        val denom = decodedCount.coerceAtLeast(1).toFloat()
-                        val merged = base.copy(
-                            identity = base.identity.copy(faceWidth = sumWidth / denom)
-                        )
-                        peakFrame to merged
+                        val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                            ?.toLongOrNull()?.coerceAtLeast(500L) ?: 2000L
+                        val frame = retriever.getFrameAtTime(durMs * 500L, MediaMetadataRetriever.OPTION_CLOSEST)
+                            ?: retriever.getFrameAtTime(durMs * 500L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            ?: throw IllegalStateException("Could not decode video frame")
+                        val out = GnmAiEngine(settings).analyzeFaceBitmap(frame, _targetState.value.renderMode)
+                        frame to out
                     } finally {
                         retriever.release()
                     }
                 }
-                if (previewBmp != null) _reconstructPreview.value = previewBmp
-                _lastInference.value = finalRes
-                _headState.update {
-                    it.copy(
-                        identity = finalRes.identity,
-                        expression = finalRes.expression,
-                        pose = finalRes.pose
-                    )
-                }
-                _reconstructStatus.value = if (finalRes.usingTflite) {
-                    "Video fit complete: shared identity + peak expression (${finalRes.numLandmarks} GLR pts)."
-                } else {
-                    "Video fit complete with ML Kit. Download GLR 33MB for 729-pt fitting."
+                val old = _reconstructPreview.value
+                _reconstructPreview.value = bmp
+                if (old != null && old !== bmp && !old.isRecycled) old.recycle()
+
+                res.onSuccess { out ->
+                    _targetState.value = out.headState
+                    _aiStatus.value = out.summary
+                }.onFailure { err ->
+                    _aiStatus.value = "AI Error: ${err.localizedMessage}"
                 }
             } catch (e: Exception) {
-                _reconstructStatus.value = "Video error: ${e.localizedMessage}"
+                _aiStatus.value = "Video error: ${e.localizedMessage}"
             } finally {
-                _isProcessingMedia.value = false
+                _isProcessing.value = false
             }
         }
+    }
+
+    private fun decodeDownsampledBitmap(uri: Uri, maxDim: Int): Bitmap {
+        val ctx = getApplication<Application>()
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        val largest = max(bounds.outWidth, bounds.outHeight)
+        while (largest / sample > maxDim) sample *= 2
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            ?: throw IllegalStateException("Could not decode image")
     }
 
     fun exportCurrentMeshObjAsync(onResult: (Intent?) -> Unit) {
@@ -281,13 +308,11 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
             val intent = withContext(Dispatchers.IO) {
                 try {
                     val ctx = getApplication<Application>()
-                    val exportsDir = File(ctx.cacheDir, "exports").apply { mkdirs() }
-                    exportsDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(4)?.forEach {
-                        it.delete()
-                    }
-                    val outFile = File(exportsDir, "wavegnm_head_${System.currentTimeMillis()}.obj")
-                    outFile.writeText(meshGenerator.exportToObj(snapshot))
-                    val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
+                    val dir = File(ctx.cacheDir, "exports").apply { mkdirs() }
+                    dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(4)?.forEach { it.delete() }
+                    val file = File(dir, "wavegnm_head_${System.currentTimeMillis()}.obj")
+                    file.writeText(meshGenerator.exportToObj(snapshot))
+                    val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
                     Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
                         putExtra(Intent.EXTRA_STREAM, uri)
@@ -303,11 +328,8 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
 
     fun startAudioWave(useMic: Boolean) {
         _isAudioRunning.value = true
-        if (useMic) {
-            audioWaveDriver.startMicCapture(viewModelScope)
-        } else {
-            audioWaveDriver.startSynthesizedDemo(viewModelScope)
-        }
+        if (useMic) audioWaveDriver.startMicCapture(viewModelScope)
+        else audioWaveDriver.startSynthesizedDemo(viewModelScope)
     }
 
     fun stopAudioWave() {
@@ -317,7 +339,8 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        smoothJob?.cancel()
         audioWaveDriver.stop()
-        landmarkEngine.close()
+        _reconstructPreview.value?.recycle()
     }
 }

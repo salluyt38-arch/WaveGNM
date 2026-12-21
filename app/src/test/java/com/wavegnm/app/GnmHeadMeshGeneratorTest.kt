@@ -23,13 +23,13 @@ class GnmHeadMeshGeneratorTest {
     @Test
     fun jawOpenDeformsMeshAndObjExportIncludesNormals() {
         val gen = GnmHeadMeshGenerator()
-        val neutral = gen.generate(GnmHeadState())
-        val open = gen.generate(
+        val neutralPositions = gen.generate(GnmHeadState()).positions.copyOf()
+        val openPositions = gen.generate(
             GnmHeadState(expression = GnmExpressionParams(jawOpen = 1.0f))
-        )
+        ).positions
         var maxDelta = 0f
-        for (i in neutral.positions.indices) {
-            val d = kotlin.math.abs(neutral.positions[i] - open.positions[i])
+        for (i in neutralPositions.indices) {
+            val d = kotlin.math.abs(neutralPositions[i] - openPositions[i])
             if (d > maxDelta) maxDelta = d
         }
         assertTrue("Expected jawOpen to deform vertices", maxDelta > 0.05f)
