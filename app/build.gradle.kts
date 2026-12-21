@@ -15,8 +15,8 @@ android {
         applicationId = "com.wavegnm.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.3.0"
+        versionCode = 9
+        versionName = "1.4.0"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
@@ -65,7 +65,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("bin")
+        noCompress += listOf("bin", "tflite")
     }
 
     packaging {
@@ -89,6 +89,9 @@ dependencies {
     implementation("androidx.camera:camera-view:$cameraxVersion")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    // Google LiteRT (TFLite) for on-demand google/glr-v4 edge_xxs (33 MB) without litert-support conflict
+    implementation("com.google.ai.edge.litert:litert:1.2.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")

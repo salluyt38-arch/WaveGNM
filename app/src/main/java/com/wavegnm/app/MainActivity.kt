@@ -28,6 +28,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.wavegnm.app.gl.GnmGlRenderer
 import com.wavegnm.app.gl.GnmGlSurfaceView
+import com.wavegnm.app.gnm.ModelDownloadState
 import com.wavegnm.app.model.RenderMode
 import com.wavegnm.app.model.WaveGnmMode
 import kotlinx.coroutines.launch
@@ -46,6 +47,8 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var rootLayout: LinearLayout
     private lateinit var statusLabel: TextView
+    private var modelBarLabel: TextView? = null
+    private var modelBarBtn: Button? = null
     private lateinit var glRenderer: GnmGlRenderer
     private var glView: GnmGlSurfaceView? = null
     private var previewView: PreviewView? = null
@@ -93,6 +96,11 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             vm.aiStatus.collect { msg ->
                 if (::statusLabel.isInitialized) statusLabel.text = msg
+            }
+        }
+        lifecycleScope.launch {
+            vm.modelState.collect { st ->
+                updateModelBar(st)
             }
         }
         lifecycleScope.launch {
@@ -254,15 +262,38 @@ class MainActivity : ComponentActivity() {
         topBar.addView(objBtn)
         rootLayout.addView(topBar, MATCH_PARENT, WRAP_CONTENT)
 
-        // 2. AI Status Strip
+        // 2. AI Status Strip + Google GNM GLR Model Bar
         statusLabel = TextView(this).apply {
             text = vm.aiStatus.value
             textSize = 12f
             setTextColor(Color.parseColor("#4CC9F0"))
-            setPadding(dp(12), dp(4), dp(12), dp(4))
+            setPadding(dp(12), dp(4), dp(12), dp(2))
             setBackgroundColor(Color.parseColor("#0E162B"))
         }
         rootLayout.addView(statusLabel, MATCH_PARENT, WRAP_CONTENT)
+
+        val modelBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(2), dp(12), dp(4))
+            setBackgroundColor(Color.parseColor("#0E162B"))
+        }
+        val mLabel = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            modelBarLabel = this
+        }
+        val mBtn = makeButton("Download GLR", "#1E293B", "#4CC9F0") {
+            when (vm.modelState.value) {
+                is ModelDownloadState.Ready -> vm.clearGlrModelCache()
+                is ModelDownloadState.Downloading -> {}
+                else -> vm.downloadAndLoadGlrModel()
+            }
+        }.also { modelBarBtn = it }
+        modelBar.addView(mLabel, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        modelBar.addView(mBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        rootLayout.addView(modelBar, MATCH_PARENT, WRAP_CONTENT)
+        updateModelBar(vm.modelState.value)
 
         // 3. Top 3D OpenGL ES GNM Head Viewport (46% height)
         val glContainer = FrameLayout(this).apply {
@@ -512,6 +543,37 @@ class MainActivity : ComponentActivity() {
         wrap.addView(tv)
         wrap.addView(seek)
         return wrap
+    }
+
+    private fun updateModelBar(st: ModelDownloadState) {
+        val lbl = modelBarLabel ?: return
+        val btn = modelBarBtn ?: return
+        when (st) {
+            is ModelDownloadState.NotDownloaded -> {
+                lbl.text = "Google GNM GLR (33 MB) not downloaded"
+                lbl.setTextColor(Color.parseColor("#CBD5E1"))
+                btn.text = "Download GLR"
+                btn.isEnabled = true
+            }
+            is ModelDownloadState.Downloading -> {
+                lbl.text = "Downloading GLR edge_xxs (${"%.1f".format(st.bytesReadMb)} MB)..."
+                lbl.setTextColor(Color.parseColor("#4CC9F0"))
+                btn.text = "${(st.progress * 100).toInt()}%"
+                btn.isEnabled = false
+            }
+            is ModelDownloadState.Ready -> {
+                lbl.text = "GNM GLR 729-pt Ready (#${st.sha256Short})"
+                lbl.setTextColor(Color.parseColor("#4ADE80"))
+                btn.text = "Clear"
+                btn.isEnabled = true
+            }
+            is ModelDownloadState.Error -> {
+                lbl.text = "GLR error: ${st.message}"
+                lbl.setTextColor(Color.parseColor("#F87171"))
+                btn.text = "Retry"
+                btn.isEnabled = true
+            }
+        }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()

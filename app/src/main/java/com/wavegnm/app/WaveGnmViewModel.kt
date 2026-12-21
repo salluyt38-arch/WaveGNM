@@ -13,6 +13,9 @@ import com.wavegnm.app.gl.GnmHeadMeshGenerator
 import com.wavegnm.app.gnm.AudioWaveDriver
 import com.wavegnm.app.gnm.AudioWaveFrame
 import com.wavegnm.app.gnm.GnmAiEngine
+import com.wavegnm.app.gnm.GnmGlrEngine
+import com.wavegnm.app.gnm.GnmModelManager
+import com.wavegnm.app.gnm.ModelDownloadState
 import com.wavegnm.app.model.GnmExpressionParams
 import com.wavegnm.app.model.GnmHeadState
 import com.wavegnm.app.model.GnmIdentityParams
@@ -35,15 +38,17 @@ import kotlin.math.max
 class WaveGnmViewModel(application: Application) : AndroidViewModel(application) {
 
     val visionConfig = VisionConfig(application)
+    val modelManager = GnmModelManager(application)
     val meshGenerator = GnmHeadMeshGenerator()
+    private val glrEngine = GnmGlrEngine()
     private val audioWaveDriver = AudioWaveDriver()
 
+    val modelState: StateFlow<ModelDownloadState> = modelManager.state
     val audioWaveFrame: StateFlow<AudioWaveFrame> = audioWaveDriver.waveFrame
 
     private val _mode = MutableStateFlow(WaveGnmMode.LIVE_CAMERA)
     val mode: StateFlow<WaveGnmMode> = _mode.asStateFlow()
 
-    // Target state from AI / Audio / Sliders; renderedState smoothly lerps toward it
     private val _targetState = MutableStateFlow(GnmHeadState())
     private val _headState = MutableStateFlow(GnmHeadState())
     val headState: StateFlow<GnmHeadState> = _headState.asStateFlow()
@@ -77,14 +82,17 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
             if (meshGenerator.loadFromAssets(getApplication())) {
                 _headState.update { it.copy() }
             }
+            modelManager.refreshState()
+            modelManager.getModelFileOrNull()?.let { file ->
+                glrEngine.loadModel(file, modelManager.getMetadataFileOrNull())
+            }
         }
-        // 30 FPS smooth interpolation toward _targetState for fluid 3D avatar mirror
         smoothJob = viewModelScope.launch(Dispatchers.Default) {
             while (isActive) {
                 val cur = _headState.value
                 val tgt = _targetState.value
                 val a = 0.25f
-                val next = GnmHeadState(
+                _headState.value = GnmHeadState(
                     identity = GnmIdentityParams(
                         faceWidth = lerp(cur.identity.faceWidth, tgt.identity.faceWidth, a),
                         jawWidth = lerp(cur.identity.jawWidth, tgt.identity.jawWidth, a),
@@ -110,7 +118,6 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                     ),
                     renderMode = tgt.renderMode
                 )
-                _headState.value = next
                 delay(33L)
             }
         }
@@ -124,6 +131,24 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
+    fun downloadAndLoadGlrModel() {
+        viewModelScope.launch {
+            modelManager.downloadGlrEdgeModel()
+            modelManager.getModelFileOrNull()?.let { file ->
+                withContext(Dispatchers.IO) {
+                    glrEngine.loadModel(file, modelManager.getMetadataFileOrNull())
+                }
+            }
+        }
+    }
+
+    fun clearGlrModelCache() {
+        viewModelScope.launch {
+            glrEngine.close()
+            modelManager.clearCache()
+        }
+    }
 
     fun selectMode(newMode: WaveGnmMode) {
         if (newMode != WaveGnmMode.AUDIO_WAVE && _isAudioRunning.value) stopAudioWave()
@@ -151,13 +176,17 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun toggleLiveAi(): Boolean {
-        if (!visionConfig.configured) {
-            _aiStatus.value = "Configure your AI API Key first!"
+        if (!visionConfig.configured && !glrEngine.isLoaded()) {
+            _aiStatus.value = "Configure AI API Key or download GNM GLR!"
             return false
         }
         val next = !_isLiveAiActive.value
         _isLiveAiActive.value = next
-        _aiStatus.value = if (next) "Live AI Mirror active..." else "Live AI Mirror paused"
+        _aiStatus.value = if (next) {
+            if (glrEngine.isLoaded()) "Hybrid Mirror active (GLR 729-pt + AI API)" else "Live AI Mirror active..."
+        } else {
+            "Live Mirror paused"
+        }
         return true
     }
 
@@ -187,6 +216,27 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
 
     fun onCameraFrame(bitmap: Bitmap) {
         if (_mode.value != WaveGnmMode.LIVE_CAMERA || !_isLiveAiActive.value) return
+
+        // 1. If official Google GNM GLR (33 MB) is downloaded, run real-time 729-pt landmark tracking
+        if (glrEngine.isLoaded()) {
+            glrEngine.infer(bitmap, _targetState.value.renderMode)?.let { glr ->
+                _targetState.update { cur ->
+                    cur.copy(
+                        expression = cur.expression.copy(
+                            jawOpen = glr.headState.expression.jawOpen,
+                            mouthSmile = glr.headState.expression.mouthSmile,
+                            browRaise = glr.headState.expression.browRaise
+                        ),
+                        pose = cur.pose.copy(
+                            yawDeg = glr.headState.pose.yawDeg,
+                            pitchDeg = glr.headState.pose.pitchDeg
+                        )
+                    )
+                }
+            }
+        }
+
+        // 2. Periodically refine full identity/blink/gaze/tongue via BYOK AI API
         val settings = visionConfig.load() ?: return
         val now = System.currentTimeMillis()
         if (aiInFlight || now - lastAiCallMs < liveIntervalMs) return
@@ -199,7 +249,8 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                 val res = GnmAiEngine(settings).analyzeFaceBitmap(copy, _targetState.value.renderMode)
                 res.onSuccess { out ->
                     _targetState.value = out.headState
-                    _aiStatus.value = out.summary
+                    val prefix = if (glrEngine.isLoaded()) "GLR 729-pt + " else ""
+                    _aiStatus.value = "$prefix${out.summary}"
                 }.onFailure { err ->
                     _aiStatus.value = "AI Error: ${err.localizedMessage?.take(80)}"
                 }
@@ -212,28 +263,39 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
 
     fun reconstructFromPhoto(uri: Uri) {
         val settings = visionConfig.load()
-        if (settings == null) {
-            _aiStatus.value = "API Key required! Open AI Key setup."
+        if (settings == null && !glrEngine.isLoaded()) {
+            _aiStatus.value = "API Key or GLR Model required!"
             return
         }
         viewModelScope.launch {
             _isProcessing.value = true
-            _aiStatus.value = "Analyzing photo via ${settings.effectiveProvider.label}..."
+            _aiStatus.value = "Reconstructing 3D GNM Head from photo..."
             try {
-                val (bmp, res) = withContext(Dispatchers.IO) {
+                val (bmp, aiRes, glrRes) = withContext(Dispatchers.IO) {
                     val decoded = decodeDownsampledBitmap(uri, maxDim = 768)
-                    val out = GnmAiEngine(settings).analyzeFaceBitmap(decoded, _targetState.value.renderMode)
-                    decoded to out
+                    val gRes = if (glrEngine.isLoaded()) glrEngine.infer(decoded, _targetState.value.renderMode) else null
+                    val aRes = settings?.let { GnmAiEngine(it).analyzeFaceBitmap(decoded, _targetState.value.renderMode) }
+                    Triple(decoded, aRes, gRes)
                 }
                 val old = _reconstructPreview.value
                 _reconstructPreview.value = bmp
                 if (old != null && old !== bmp && !old.isRecycled) old.recycle()
 
-                res.onSuccess { out ->
-                    _targetState.value = out.headState
-                    _aiStatus.value = out.summary
-                }.onFailure { err ->
-                    _aiStatus.value = "AI Error: ${err.localizedMessage}"
+                if (aiRes != null) {
+                    aiRes.onSuccess { out ->
+                        _targetState.value = out.headState
+                        _aiStatus.value = if (glrRes != null) "GLR (${glrRes.numLandmarks} pts) + ${out.summary}" else out.summary
+                    }.onFailure { err ->
+                        if (glrRes != null) {
+                            _targetState.value = glrRes.headState
+                            _aiStatus.value = "GLR (${glrRes.numLandmarks} pts) fitted (AI err: ${err.localizedMessage?.take(40)})"
+                        } else {
+                            _aiStatus.value = "AI Error: ${err.localizedMessage}"
+                        }
+                    }
+                } else if (glrRes != null) {
+                    _targetState.value = glrRes.headState
+                    _aiStatus.value = "Fitted with GNM GLR (${glrRes.numLandmarks} landmarks)"
                 }
             } catch (e: Exception) {
                 _aiStatus.value = "Photo error: ${e.localizedMessage}"
@@ -245,15 +307,15 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
 
     fun reconstructFromVideo(uri: Uri) {
         val settings = visionConfig.load()
-        if (settings == null) {
-            _aiStatus.value = "API Key required! Open AI Key setup."
+        if (settings == null && !glrEngine.isLoaded()) {
+            _aiStatus.value = "API Key or GLR Model required!"
             return
         }
         viewModelScope.launch {
             _isProcessing.value = true
-            _aiStatus.value = "Extracting video frame for ${settings.effectiveProvider.label}..."
+            _aiStatus.value = "Extracting video frame for 3D GNM reconstruction..."
             try {
-                val (bmp, res) = withContext(Dispatchers.IO) {
+                val (bmp, aiRes, glrRes) = withContext(Dispatchers.IO) {
                     val ctx = getApplication<Application>()
                     val retriever = MediaMetadataRetriever()
                     try {
@@ -263,8 +325,9 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                         val frame = retriever.getFrameAtTime(durMs * 500L, MediaMetadataRetriever.OPTION_CLOSEST)
                             ?: retriever.getFrameAtTime(durMs * 500L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                             ?: throw IllegalStateException("Could not decode video frame")
-                        val out = GnmAiEngine(settings).analyzeFaceBitmap(frame, _targetState.value.renderMode)
-                        frame to out
+                        val gRes = if (glrEngine.isLoaded()) glrEngine.infer(frame, _targetState.value.renderMode) else null
+                        val aRes = settings?.let { GnmAiEngine(it).analyzeFaceBitmap(frame, _targetState.value.renderMode) }
+                        Triple(frame, aRes, gRes)
                     } finally {
                         retriever.release()
                     }
@@ -273,11 +336,21 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                 _reconstructPreview.value = bmp
                 if (old != null && old !== bmp && !old.isRecycled) old.recycle()
 
-                res.onSuccess { out ->
-                    _targetState.value = out.headState
-                    _aiStatus.value = out.summary
-                }.onFailure { err ->
-                    _aiStatus.value = "AI Error: ${err.localizedMessage}"
+                if (aiRes != null) {
+                    aiRes.onSuccess { out ->
+                        _targetState.value = out.headState
+                        _aiStatus.value = if (glrRes != null) "GLR (${glrRes.numLandmarks} pts) + ${out.summary}" else out.summary
+                    }.onFailure { err ->
+                        if (glrRes != null) {
+                            _targetState.value = glrRes.headState
+                            _aiStatus.value = "GLR (${glrRes.numLandmarks} pts) fitted"
+                        } else {
+                            _aiStatus.value = "AI Error: ${err.localizedMessage}"
+                        }
+                    }
+                } else if (glrRes != null) {
+                    _targetState.value = glrRes.headState
+                    _aiStatus.value = "Video fitted with GNM GLR (${glrRes.numLandmarks} landmarks)"
                 }
             } catch (e: Exception) {
                 _aiStatus.value = "Video error: ${e.localizedMessage}"
@@ -341,6 +414,7 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
         super.onCleared()
         smoothJob?.cancel()
         audioWaveDriver.stop()
+        glrEngine.close()
         _reconstructPreview.value?.recycle()
     }
 }
