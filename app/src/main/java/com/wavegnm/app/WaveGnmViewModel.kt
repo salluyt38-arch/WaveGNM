@@ -60,13 +60,11 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
     val isAudioRunning: StateFlow<Boolean> = _isAudioRunning.asStateFlow()
 
     init {
-        // Load TFLite model if already cached
         modelManager.getModelFileOrNull()?.let { file ->
             viewModelScope.launch(Dispatchers.IO) {
-                landmarkEngine.loadModel(file)
+                landmarkEngine.loadModel(file, modelManager.getMetadataFileOrNull())
             }
         }
-        // Pipe audio wave frames into headState when in AUDIO_WAVE mode
         viewModelScope.launch {
             audioWaveDriver.waveFrame.collect { frame ->
                 if (_mode.value == WaveGnmMode.AUDIO_WAVE && _isAudioRunning.value) {
@@ -109,9 +107,16 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
             val file = modelManager.getModelFileOrNull()
             if (file != null) {
                 withContext(Dispatchers.IO) {
-                    landmarkEngine.loadModel(file)
+                    landmarkEngine.loadModel(file, modelManager.getMetadataFileOrNull())
                 }
             }
+        }
+    }
+
+    fun clearModelCache() {
+        viewModelScope.launch {
+            landmarkEngine.close()
+            modelManager.clearCache()
         }
     }
 
@@ -120,7 +125,6 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
         val result = landmarkEngine.infer(bitmap)
         _lastInference.value = result
         _headState.update { current ->
-            // Smoothly blend live pose & expression
             val a = 0.45f
             current.copy(
                 expression = current.expression.copy(
@@ -142,10 +146,17 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val result = withContext(Dispatchers.IO) {
                     val ctx = getApplication<Application>()
+                    val opts = BitmapFactory.Options().apply {
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
                     val bmp = ctx.contentResolver.openInputStream(uri)?.use {
-                        BitmapFactory.decodeStream(it)
+                        BitmapFactory.decodeStream(it, null, opts)
                     } ?: throw IllegalStateException("Could not decode image")
-                    landmarkEngine.infer(bmp)
+                    try {
+                        landmarkEngine.infer(bmp)
+                    } finally {
+                        bmp.recycle()
+                    }
                 }
                 _lastInference.value = result
                 _headState.update {
@@ -158,7 +169,7 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                 _reconstructStatus.value = if (result.usingTflite) {
                     "Fitted 3D GNM Head using ${result.numLandmarks} GLR landmarks."
                 } else {
-                    "Preview reconstruction complete. Download GLR 33MB for 729-point accuracy."
+                    "Preview complete. Download GLR 33MB for 729-point accuracy."
                 }
             } catch (e: Exception) {
                 _reconstructStatus.value = "Photo error: ${e.localizedMessage}"
@@ -176,37 +187,50 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                 val avgResult = withContext(Dispatchers.IO) {
                     val ctx = getApplication<Application>()
                     val retriever = MediaMetadataRetriever()
-                    retriever.setDataSource(ctx, uri)
-                    val durationMs = retriever.extractMetadata(
-                        MediaMetadataRetriever.METADATA_KEY_DURATION
-                    )?.toLongOrNull() ?: 2000L
+                    try {
+                        retriever.setDataSource(ctx, uri)
+                        val durationMs = retriever.extractMetadata(
+                            MediaMetadataRetriever.METADATA_KEY_DURATION
+                        )?.toLongOrNull()?.coerceAtLeast(500L) ?: 2000L
 
-                    val sampleCount = 6
-                    var sumWidth = 0f
-                    var sumJaw = 0f
-                    var sumSmile = 0f
-                    var lastRes: LandmarkInferenceResult? = null
+                        val sampleCount = 6
+                        var decodedCount = 0
+                        var sumWidth = 0f
+                        var sumJaw = 0f
+                        var sumSmile = 0f
+                        var lastRes: LandmarkInferenceResult? = null
 
-                    for (i in 0 until sampleCount) {
-                        val timeUs = (durationMs * 1000L * i) / sampleCount
-                        val frame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                        if (frame != null) {
-                            val res = landmarkEngine.infer(frame)
-                            sumWidth += res.identity.faceWidth
-                            sumJaw += res.expression.jawOpen
-                            sumSmile += res.expression.mouthSmile
-                            lastRes = res
+                        for (i in 0 until sampleCount) {
+                            val timeUs = (durationMs * 1000L * i) / sampleCount
+                            val frame = retriever.getFrameAtTime(
+                                timeUs,
+                                MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                            )
+                            if (frame != null) {
+                                try {
+                                    val res = landmarkEngine.infer(frame)
+                                    sumWidth += res.identity.faceWidth
+                                    sumJaw += res.expression.jawOpen
+                                    sumSmile += res.expression.mouthSmile
+                                    lastRes = res
+                                    decodedCount++
+                                } finally {
+                                    frame.recycle()
+                                }
+                            }
                         }
-                    }
-                    retriever.release()
-                    val base = lastRes ?: throw IllegalStateException("No frames decoded from video")
-                    base.copy(
-                        identity = base.identity.copy(faceWidth = sumWidth / sampleCount),
-                        expression = base.expression.copy(
-                            jawOpen = sumJaw / sampleCount,
-                            mouthSmile = sumSmile / sampleCount
+                        val base = lastRes ?: throw IllegalStateException("No frames decoded from video")
+                        val denom = decodedCount.coerceAtLeast(1).toFloat()
+                        base.copy(
+                            identity = base.identity.copy(faceWidth = sumWidth / denom),
+                            expression = base.expression.copy(
+                                jawOpen = sumJaw / denom,
+                                mouthSmile = sumSmile / denom
+                            )
                         )
-                    )
+                    } finally {
+                        retriever.release()
+                    }
                 }
                 _lastInference.value = avgResult
                 _headState.update {
@@ -219,7 +243,7 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                 _reconstructStatus.value = if (avgResult.usingTflite) {
                     "Multi-frame video fit complete (${avgResult.numLandmarks} GLR landmarks)."
                 } else {
-                    "Video preview fit complete. Download GLR 33MB for full 729-point fitting."
+                    "Video preview complete. Download GLR 33MB for full 729-point fitting."
                 }
             } catch (e: Exception) {
                 _reconstructStatus.value = "Video error: ${e.localizedMessage}"
@@ -229,20 +253,30 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun exportCurrentMeshObj(): Intent? {
-        return try {
-            val ctx = getApplication<Application>()
-            val exportsDir = File(ctx.cacheDir, "exports").apply { mkdirs() }
-            val outFile = File(exportsDir, "wavegnm_head_${System.currentTimeMillis()}.obj")
-            outFile.writeText(meshGenerator.exportToObj(_headState.value))
-            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
-            Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    fun exportCurrentMeshObjAsync(onResult: (Intent?) -> Unit) {
+        val snapshot = _headState.value
+        viewModelScope.launch {
+            val intent = withContext(Dispatchers.IO) {
+                try {
+                    val ctx = getApplication<Application>()
+                    val exportsDir = File(ctx.cacheDir, "exports").apply { mkdirs() }
+                    // Keep at most 5 recent exports to avoid cache bloat
+                    exportsDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(4)?.forEach {
+                        it.delete()
+                    }
+                    val outFile = File(exportsDir, "wavegnm_head_${System.currentTimeMillis()}.obj")
+                    outFile.writeText(meshGenerator.exportToObj(snapshot))
+                    val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                } catch (_: Exception) {
+                    null
+                }
             }
-        } catch (_: Exception) {
-            null
+            onResult(intent)
         }
     }
 

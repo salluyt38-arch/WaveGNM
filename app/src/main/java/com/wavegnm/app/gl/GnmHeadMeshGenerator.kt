@@ -39,7 +39,8 @@ class GnmHeadMeshGenerator {
         val positions: FloatArray,
         val normals: FloatArray,
         val colors: FloatArray,
-        val indices: ShortArray
+        val indices: ShortArray,
+        val wireIndices: ShortArray
     )
 
     private val skinBasePositions: FloatArray
@@ -197,7 +198,22 @@ class GnmHeadMeshGenerator {
         }
 
         val normals = computeVertexNormals(positions, indices)
-        return MeshBuffers(positions, normals, colors, indices)
+        val wireIndices = buildWireframeIndices(indices)
+        return MeshBuffers(positions, normals, colors, indices, wireIndices)
+    }
+
+    private fun buildWireframeIndices(triIndices: ShortArray): ShortArray {
+        val wire = ShortArray(triIndices.size * 2)
+        var w = 0
+        for (i in triIndices.indices step 3) {
+            val a = triIndices[i]
+            val b = triIndices[i + 1]
+            val c = triIndices[i + 2]
+            wire[w++] = a; wire[w++] = b
+            wire[w++] = b; wire[w++] = c
+            wire[w++] = c; wire[w++] = a
+        }
+        return wire
     }
 
     fun exportToObj(state: GnmHeadState): String {
@@ -213,11 +229,19 @@ class GnmHeadMeshGenerator {
                 .append(mesh.positions[i * 3 + 1]).append(' ')
                 .append(mesh.positions[i * 3 + 2]).append('\n')
         }
+        for (i in 0 until vCount) {
+            sb.append("vn ")
+                .append(mesh.normals[i * 3]).append(' ')
+                .append(mesh.normals[i * 3 + 1]).append(' ')
+                .append(mesh.normals[i * 3 + 2]).append('\n')
+        }
         for (i in mesh.indices.indices step 3) {
             val a = mesh.indices[i].toInt() + 1
             val b = mesh.indices[i + 1].toInt() + 1
             val c = mesh.indices[i + 2].toInt() + 1
-            sb.append("f ").append(a).append(' ').append(b).append(' ').append(c).append('\n')
+            sb.append("f ").append(a).append("//").append(a).append(' ')
+                .append(b).append("//").append(b).append(' ')
+                .append(c).append("//").append(c).append('\n')
         }
         return sb.toString()
     }

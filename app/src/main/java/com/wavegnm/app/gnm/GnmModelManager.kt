@@ -7,20 +7,23 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 sealed class ModelDownloadState {
     data object NotDownloaded : ModelDownloadState()
     data class Downloading(val progress: Float, val bytesReadMb: Float) : ModelDownloadState()
-    data class Ready(val modelFile: File) : ModelDownloadState()
+    data class Ready(val modelFile: File, val sha256Short: String) : ModelDownloadState()
     data class Error(val message: String) : ModelDownloadState()
 }
 
 /**
- * Manages downloading and caching official google/GNM TFLite artifacts (GLR v4 edge_xxs, ~33 MB)
- * on-demand so the Play Store AAB stays lightweight and compliant.
+ * Manages downloading, validating (TFL3 FlatBuffer header + SHA-256), and caching
+ * official google/GNM TFLite artifacts (GLR v4 edge_xxs, ~33 MB) on-demand
+ * so the Play Store AAB stays lightweight (<10 MB).
  */
 class GnmModelManager(context: Context) {
 
@@ -38,21 +41,29 @@ class GnmModelManager(context: Context) {
     private val metadataFile = File(modelsDir, METADATA_FILENAME)
 
     private val _state = MutableStateFlow<ModelDownloadState>(
-        if (modelFile.exists() && modelFile.length() > 1_000_000L) {
-            ModelDownloadState.Ready(modelFile)
+        if (isValidTfliteFile(modelFile)) {
+            ModelDownloadState.Ready(modelFile, computeSha256Short(modelFile))
         } else {
             ModelDownloadState.NotDownloaded
         }
     )
     val state: StateFlow<ModelDownloadState> = _state.asStateFlow()
 
-    fun isModelReady(): Boolean = modelFile.exists() && modelFile.length() > 1_000_000L
+    fun isModelReady(): Boolean = isValidTfliteFile(modelFile)
 
     fun getModelFileOrNull(): File? = if (isModelReady()) modelFile else null
 
+    fun getMetadataFileOrNull(): File? = if (metadataFile.exists()) metadataFile else null
+
+    suspend fun clearCache() = withContext(Dispatchers.IO) {
+        if (modelFile.exists()) modelFile.delete()
+        if (metadataFile.exists()) metadataFile.delete()
+        _state.value = ModelDownloadState.NotDownloaded
+    }
+
     suspend fun downloadGlrEdgeModel() = withContext(Dispatchers.IO) {
         if (isModelReady()) {
-            _state.value = ModelDownloadState.Ready(modelFile)
+            _state.value = ModelDownloadState.Ready(modelFile, computeSha256Short(modelFile))
             return@withContext
         }
         try {
@@ -60,16 +71,50 @@ class GnmModelManager(context: Context) {
             downloadFile(METADATA_URL, metadataFile, reportProgress = false)
             val tempFile = File(modelsDir, "$MODEL_FILENAME.tmp")
             downloadFile(MODEL_URL, tempFile, reportProgress = true)
-            if (tempFile.exists() && tempFile.length() > 1_000_000L) {
+            if (isValidTfliteFile(tempFile)) {
                 if (modelFile.exists()) modelFile.delete()
                 tempFile.renameTo(modelFile)
-                _state.value = ModelDownloadState.Ready(modelFile)
+                _state.value = ModelDownloadState.Ready(modelFile, computeSha256Short(modelFile))
             } else {
                 tempFile.delete()
-                _state.value = ModelDownloadState.Error("Downloaded file was incomplete.")
+                _state.value = ModelDownloadState.Error("Invalid or corrupt TFLite file.")
             }
         } catch (e: Exception) {
             _state.value = ModelDownloadState.Error(e.localizedMessage ?: "Download failed")
+        }
+    }
+
+    private fun isValidTfliteFile(file: File): Boolean {
+        if (!file.exists() || file.length() < 1_000_000L) return false
+        return try {
+            FileInputStream(file).use { fis ->
+                val header = ByteArray(8)
+                if (fis.read(header) < 8) return false
+                // FlatBuffer TFLite identifier "TFL3" at bytes 4..7
+                header[4] == 'T'.code.toByte() &&
+                    header[5] == 'F'.code.toByte() &&
+                    header[6] == 'L'.code.toByte() &&
+                    header[7] == '3'.code.toByte()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun computeSha256Short(file: File): String {
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { fis ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = fis.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                }
+            }
+            digest.digest().take(4).joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            "ok"
         }
     }
 

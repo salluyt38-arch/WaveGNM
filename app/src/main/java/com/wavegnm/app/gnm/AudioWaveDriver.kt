@@ -22,6 +22,7 @@ import kotlin.math.sqrt
 data class AudioWaveFrame(
     val waveform: FloatArray = FloatArray(48),
     val rmsLevel: Float = 0f,
+    val isSpeechActive: Boolean = false,
     val expression: GnmExpressionParams = GnmExpressionParams(),
     val pose: GnmPoseParams = GnmPoseParams(),
     val isLiveMic: Boolean = false
@@ -29,7 +30,8 @@ data class AudioWaveFrame(
 
 /**
  * Captures real-time microphone audio (or plays a synthesized speech wave demo)
- * and drives GNM Head jaw, lips, tongue, brow, and subtle head-nod articulation.
+ * with adaptive noise-floor gating and speech-band energy estimation
+ * to drive GNM Head jaw, lips, tongue, brow, and subtle head-nod articulation.
  */
 class AudioWaveDriver {
 
@@ -53,7 +55,7 @@ class AudioWaveDriver {
         ).coerceAtLeast(2048)
 
         val recorder = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
@@ -72,47 +74,63 @@ class AudioWaveDriver {
             var smoothJaw = 0f
             var smoothFunnel = 0f
             var smoothTongue = 0f
+            var noiseFloor = 0.015f
             var phase = 0f
 
             while (isActive) {
                 val read = recorder.read(shortBuf, 0, shortBuf.size)
                 if (read > 0) {
+                    // 1. Compute DC mean
+                    var mean = 0.0
+                    for (i in 0 until read) mean += shortBuf[i]
+                    mean /= read
+
+                    // 2. DC-removed RMS + speech-band (ZCR in typical vocal range)
                     var sumSq = 0.0
                     var zeroCrossings = 0
+                    var prevSample = 0.0
                     for (i in 0 until read) {
-                        val v = shortBuf[i] / 32768f
-                        sumSq += v * v
-                        if (i > 0 && ((shortBuf[i] >= 0 && shortBuf[i - 1] < 0) ||
-                                    (shortBuf[i] < 0 && shortBuf[i - 1] >= 0))
-                        ) {
+                        val s = (shortBuf[i] - mean) / 32768.0
+                        sumSq += s * s
+                        if (i > 0 && ((s >= 0 && prevSample < 0) || (s < 0 && prevSample >= 0))) {
                             zeroCrossings++
                         }
+                        prevSample = s
                     }
                     val rms = sqrt(sumSq / read).toFloat()
                     val zcr = zeroCrossings.toFloat() / read.toFloat()
 
-                    val targetJaw = (rms * 4.5f).coerceIn(0f, 1f)
-                    val targetFunnel = ((1f - zcr * 4f) * rms * 3.0f).coerceIn(0f, 0.8f)
-                    val targetTongue = if (zcr > 0.14f && rms > 0.06f) (rms * 2.5f).coerceIn(0f, 0.7f) else 0f
+                    // Adaptive noise floor tracking (rises slowly, drops faster)
+                    if (rms < noiseFloor * 1.4f) {
+                        noiseFloor = noiseFloor * 0.92f + rms * 0.08f
+                    }
+                    val effectiveGate = (noiseFloor * 1.8f).coerceIn(0.012f, 0.08f)
+                    val gatedRms = (rms - effectiveGate).coerceAtLeast(0f)
+                    val isSpeech = gatedRms > 0.005f && zcr in 0.02f..0.42f
 
-                    smoothJaw = smoothJaw * 0.65f + targetJaw * 0.35f
-                    smoothFunnel = smoothFunnel * 0.75f + targetFunnel * 0.25f
-                    smoothTongue = smoothTongue * 0.75f + targetTongue * 0.25f
+                    val targetJaw = if (isSpeech) (gatedRms * 5.2f).coerceIn(0f, 1f) else 0f
+                    val targetFunnel = if (isSpeech) ((1f - zcr * 3.5f) * gatedRms * 3.5f).coerceIn(0f, 0.8f) else 0f
+                    val targetTongue = if (isSpeech && zcr > 0.14f) (gatedRms * 2.8f).coerceIn(0f, 0.7f) else 0f
+
+                    smoothJaw = smoothJaw * 0.60f + targetJaw * 0.40f
+                    smoothFunnel = smoothFunnel * 0.72f + targetFunnel * 0.28f
+                    smoothTongue = smoothTongue * 0.72f + targetTongue * 0.28f
                     phase += 0.08f
 
                     val bars = FloatArray(48) { idx ->
                         val sIdx = (idx * read / 48).coerceIn(0, read - 1)
-                        abs(shortBuf[sIdx] / 32768f).coerceIn(0f, 1f)
+                        abs((shortBuf[sIdx] - mean.toFloat()) / 32768f).coerceIn(0f, 1f)
                     }
 
                     _waveFrame.value = AudioWaveFrame(
                         waveform = bars,
                         rmsLevel = rms,
+                        isSpeechActive = isSpeech,
                         expression = GnmExpressionParams(
                             jawOpen = smoothJaw,
                             mouthFunnel = smoothFunnel,
-                            mouthSmile = (smoothJaw * 0.25f),
-                            browRaise = (smoothJaw * 0.45f),
+                            mouthSmile = (smoothJaw * 0.22f),
+                            browRaise = (smoothJaw * 0.40f),
                             tongueOut = smoothTongue
                         ),
                         pose = GnmPoseParams(
@@ -134,12 +152,12 @@ class AudioWaveDriver {
                 t += 0.12f
                 val envelope = ((sin(t * 1.7f) * 0.5f + 0.5f) * (0.4f + 0.6f * abs(sin(t * 0.6f)))).coerceIn(0f, 1f)
                 val bars = FloatArray(48) { idx ->
-                    val wave = abs(sin(t * 2.5f + idx * 0.35f)) * envelope
-                    wave.coerceIn(0.05f, 1f)
+                    (abs(sin(t * 2.5f + idx * 0.35f)) * envelope).coerceIn(0.05f, 1f)
                 }
                 _waveFrame.value = AudioWaveFrame(
                     waveform = bars,
                     rmsLevel = envelope * 0.4f,
+                    isSpeechActive = true,
                     expression = GnmExpressionParams(
                         jawOpen = envelope * 0.78f,
                         mouthFunnel = (abs(sin(t * 0.9f)) * envelope * 0.55f),

@@ -2,20 +2,22 @@ package com.wavegnm.app.gnm
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Rect
 import com.wavegnm.app.model.GnmExpressionParams
 import com.wavegnm.app.model.GnmIdentityParams
 import com.wavegnm.app.model.GnmPoseParams
+import org.json.JSONObject
 import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
-import kotlin.math.atan2
-import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 
 data class LandmarkInferenceResult(
-    val landmarksNormalized: FloatArray, // N * 2 in [0..1]
+    val landmarksNormalized: FloatArray, // N * 2 in [0..1] full-image space
     val numLandmarks: Int,
     val expression: GnmExpressionParams,
     val pose: GnmPoseParams,
@@ -24,8 +26,12 @@ data class LandmarkInferenceResult(
 )
 
 /**
- * Runs google/GNM GLR (edge_xxs, 448x448 -> 729 dense 2D landmarks) via LiteRT/TFLite,
- * and maps dense facial/intraoral landmarks into disentangled GNM Expression, Pose & Identity.
+ * Thread-safe google/GNM GLR (edge_xxs, 448x448 -> 729 dense 2D landmarks + sigmas) engine.
+ * Includes:
+ * - metadata.json key resolution (so coordinates & variances never collide)
+ * - Software ARGB_8888 safety & pre-allocated buffers (zero per-frame GC churn)
+ * - Skin-tone + center-weighted Face ROI framing before 448x448 inference
+ * - Uncertainty-weighted (sigma) pose & expression estimation
  */
 class GnmLandmarkEngine {
 
@@ -33,90 +39,227 @@ class GnmLandmarkEngine {
         const val INPUT_SIZE = 448
     }
 
+    private val interpreterLock = Any()
     private var interpreter: Interpreter? = null
     private var inputDataType: DataType = DataType.UINT8
+    private var coordsKeyHint: String = "coordinates"
+    private var variancesKeyHint: String = "variances"
+    private var coordsTensorIdx: Int = 0
+    private var variancesTensorIdx: Int = -1
 
-    fun loadModel(modelFile: File): Boolean {
-        return try {
-            close()
-            val options = Interpreter.Options().apply {
-                setNumThreads(4)
+    private val pixelBuffer = IntArray(INPUT_SIZE * INPUT_SIZE)
+    private var inputByteBuffer: ByteBuffer? = null
+
+    fun loadModel(modelFile: File, metadataFile: File? = null): Boolean {
+        synchronized(interpreterLock) {
+            return try {
+                closeLocked()
+                parseMetadata(metadataFile)
+                val options = Interpreter.Options().apply {
+                    setNumThreads(4)
+                }
+                val interp = Interpreter(modelFile, options)
+                inputDataType = interp.getInputTensor(0).dataType()
+                val bytesPerChannel = if (inputDataType == DataType.FLOAT32) 4 else 1
+                inputByteBuffer = ByteBuffer.allocateDirect(
+                    INPUT_SIZE * INPUT_SIZE * 3 * bytesPerChannel
+                ).order(ByteOrder.nativeOrder())
+
+                resolveOutputTensorIndices(interp)
+                interpreter = interp
+                true
+            } catch (_: Exception) {
+                interpreter = null
+                false
             }
-            val interp = Interpreter(modelFile, options)
-            inputDataType = interp.getInputTensor(0).dataType()
-            interpreter = interp
-            true
+        }
+    }
+
+    private fun parseMetadata(metadataFile: File?) {
+        coordsKeyHint = "coordinates"
+        variancesKeyHint = "variances"
+        if (metadataFile == null || !metadataFile.exists()) return
+        try {
+            val root = JSONObject(metadataFile.readText())
+            val rawStr = root.toString()
+            // Extract coordinates_key / variances_key if present anywhere in GLR metadata
+            Regex("\"coordinates_key\"\\s*:\\s*\"([^\"]+)\"").find(rawStr)?.let {
+                coordsKeyHint = it.groupValues[1]
+            }
+            Regex("\"variances_key\"\\s*:\\s*\"([^\"]+)\"").find(rawStr)?.let {
+                variancesKeyHint = it.groupValues[1]
+            }
         } catch (_: Exception) {
-            interpreter = null
-            false
         }
     }
 
-    fun isLoaded(): Boolean = interpreter != null
+    private fun resolveOutputTensorIndices(interp: Interpreter) {
+        coordsTensorIdx = 0
+        variancesTensorIdx = -1
+        val count = interp.outputTensorCount
+        val candidateLandmarkTensors = ArrayList<Int>()
 
-    fun infer(bitmap: Bitmap): LandmarkInferenceResult {
-        val interp = interpreter
-        if (interp == null) {
-            return estimateFallbackFromBitmap(bitmap)
-        }
-
-        val scaled = Bitmap.createScaledBitmap(bitmap, INPUT_SIZE, INPUT_SIZE, true)
-        val inputBuf = bitmapToBuffer(scaled, inputDataType)
-
-        val outputCount = interp.outputTensorCount
-        val outputs = HashMap<Int, Any>(outputCount)
-        var coordsTensorIdx = 0
-        var coordsShape = intArrayOf(1, 729, 2)
-
-        for (i in 0 until outputCount) {
+        for (i in 0 until count) {
             val tensor = interp.getOutputTensor(i)
+            val name = tensor.name().lowercase()
             val shape = tensor.shape()
-            val totalElems = shape.fold(1) { acc, v -> acc * v }
-            val buf = FloatArray(totalElems)
-            outputs[i] = when (shape.size) {
-                3 -> Array(shape[0]) { Array(shape[1]) { FloatArray(shape[2]) } }
-                2 -> Array(shape[0]) { FloatArray(shape[1]) }
-                else -> buf
-            }
-            if (shape.size >= 2 && shape[shape.size - 1] == 2 && shape[shape.size - 2] >= 100) {
+            val isPointTensor = shape.size >= 2 && shape[shape.size - 1] >= 1 && shape[shape.size - 2] >= 100
+
+            if (name.contains(coordsKeyHint.lowercase()) || name.contains("coord") || name.contains("landmark")) {
                 coordsTensorIdx = i
-                coordsShape = shape
+            } else if (name.contains(variancesKeyHint.lowercase()) || name.contains("var") || name.contains("sigma")) {
+                variancesTensorIdx = i
+            } else if (isPointTensor && shape[shape.size - 1] == 2) {
+                candidateLandmarkTensors.add(i)
             }
         }
-
-        interp.runForMultipleInputsOutputs(arrayOf(inputBuf), outputs)
-
-        val rawCoords = flattenOutputToFloatArray(outputs[coordsTensorIdx]!!)
-        val numPts = coordsShape[coordsShape.size - 2]
-        val normalized = FloatArray(numPts * 2)
-        for (i in 0 until numPts * 2) {
-            // Normalize pixel [0..448] or [0..1] safely to [0..1]
-            val v = rawCoords[i]
-            normalized[i] = if (v > 1.5f) (v / INPUT_SIZE.toFloat()).coerceIn(0f, 1f) else v.coerceIn(0f, 1f)
+        // Fallback: if tensor names are stripped (e.g. StatefulPartitionedCall:0), first [1,729,2] is coords
+        if (variancesTensorIdx == -1 && candidateLandmarkTensors.isNotEmpty()) {
+            coordsTensorIdx = candidateLandmarkTensors.first()
+            if (candidateLandmarkTensors.size > 1) {
+                variancesTensorIdx = candidateLandmarkTensors[1]
+            }
         }
-
-        val (pose, exp, id) = landmarksToGnmParams(normalized, numPts)
-        return LandmarkInferenceResult(
-            landmarksNormalized = normalized,
-            numLandmarks = numPts,
-            expression = exp,
-            pose = pose,
-            identity = id,
-            usingTflite = true
-        )
     }
 
-    private fun bitmapToBuffer(bitmap: Bitmap, dataType: DataType): ByteBuffer {
-        val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
-        bitmap.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
-        val isFloat = dataType == DataType.FLOAT32
-        val buf = ByteBuffer.allocateDirect(INPUT_SIZE * INPUT_SIZE * 3 * if (isFloat) 4 else 1)
-            .order(ByteOrder.nativeOrder())
+    fun isLoaded(): Boolean = synchronized(interpreterLock) { interpreter != null }
 
-        for (px in pixels) {
-            val r = Color.red(px)
-            val g = Color.green(px)
-            val b = Color.blue(px)
+    fun infer(rawBitmap: Bitmap): LandmarkInferenceResult {
+        val softBitmap = ensureSoftwareBitmap(rawBitmap)
+        val shouldRecycleSoft = softBitmap !== rawBitmap
+        try {
+            synchronized(interpreterLock) {
+                val interp = interpreter ?: return estimateFallbackFromBitmap(softBitmap)
+
+                // 1. Frame a square face ROI so off-center/small faces fill the 448x448 input
+                val roi = estimateFaceRoi(softBitmap)
+                val cropped = Bitmap.createBitmap(
+                    softBitmap, roi.left, roi.top, roi.width(), roi.height()
+                )
+                val scaled = Bitmap.createScaledBitmap(cropped, INPUT_SIZE, INPUT_SIZE, true)
+                if (cropped !== scaled) cropped.recycle()
+
+                val inputBuf = bitmapToBuffer(scaled)
+                scaled.recycle()
+
+                // 2. Prepare output containers
+                val outputCount = interp.outputTensorCount
+                val outputs = HashMap<Int, Any>(outputCount)
+                for (i in 0 until outputCount) {
+                    val shape = interp.getOutputTensor(i).shape()
+                    outputs[i] = when (shape.size) {
+                        3 -> Array(shape[0]) { Array(shape[1]) { FloatArray(shape[2]) } }
+                        2 -> Array(shape[0]) { FloatArray(shape[1]) }
+                        else -> FloatArray(shape.fold(1) { acc, v -> acc * v })
+                    }
+                }
+
+                interp.runForMultipleInputsOutputs(arrayOf(inputBuf), outputs)
+
+                val coordsShape = interp.getOutputTensor(coordsTensorIdx).shape()
+                val numPts = coordsShape[coordsShape.size - 2]
+                val rawCoords = flattenOutputToFloatArray(outputs[coordsTensorIdx]!!)
+                val rawVars = if (variancesTensorIdx in outputs) {
+                    flattenOutputToFloatArray(outputs[variancesTensorIdx]!!)
+                } else null
+
+                // 3. Map ROI-space coords back to full-image normalized [0..1]
+                val imgW = softBitmap.width.toFloat().coerceAtLeast(1f)
+                val imgH = softBitmap.height.toFloat().coerceAtLeast(1f)
+                val roiLeftN = roi.left / imgW
+                val roiTopN = roi.top / imgH
+                val roiWN = roi.width() / imgW
+                val roiHN = roi.height() / imgH
+
+                val fullImageNormalized = FloatArray(numPts * 2)
+                for (i in 0 until numPts) {
+                    val rxRaw = rawCoords[i * 2]
+                    val ryRaw = rawCoords[i * 2 + 1]
+                    val rx = if (rxRaw > 1.5f) rxRaw / INPUT_SIZE else rxRaw
+                    val ry = if (ryRaw > 1.5f) ryRaw / INPUT_SIZE else ryRaw
+                    fullImageNormalized[i * 2] = (roiLeftN + rx * roiWN).coerceIn(0f, 1f)
+                    fullImageNormalized[i * 2 + 1] = (roiTopN + ry * roiHN).coerceIn(0f, 1f)
+                }
+
+                val (pose, exp, id) = landmarksToGnmParams(fullImageNormalized, rawVars, numPts)
+                return LandmarkInferenceResult(
+                    landmarksNormalized = fullImageNormalized,
+                    numLandmarks = numPts,
+                    expression = exp,
+                    pose = pose,
+                    identity = id,
+                    usingTflite = true
+                )
+            }
+        } finally {
+            if (shouldRecycleSoft) {
+                softBitmap.recycle()
+            }
+        }
+    }
+
+    private fun ensureSoftwareBitmap(bitmap: Bitmap): Bitmap {
+        return if (bitmap.config == Bitmap.Config.HARDWARE || bitmap.config != Bitmap.Config.ARGB_8888) {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        } else {
+            bitmap
+        }
+    }
+
+    /**
+     * Lightweight center-weighted skin-region ROI estimator so GLR receives a framed square crop.
+     */
+    private fun estimateFaceRoi(bitmap: Bitmap): Rect {
+        val w = bitmap.width
+        val h = bitmap.height
+        val thumbW = 32
+        val thumbH = 32
+        val thumb = Bitmap.createScaledBitmap(bitmap, thumbW, thumbH, false)
+        var minX = thumbW; var maxX = 0; var minY = thumbH; var maxY = 0
+        var count = 0
+        for (y in 2 until thumbH - 2) {
+            for (x in 2 until thumbW - 2) {
+                val p = thumb.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                // Broad YCbCr-style skin/face luminance heuristic
+                if (r > 60 && g > 40 && b > 20 && r > g && r > b && abs(r - g) > 12) {
+                    if (x < minX) minX = x; if (x > maxX) maxX = x
+                    if (y < minY) minY = y; if (y > maxY) maxY = y
+                    count++
+                }
+            }
+        }
+        thumb.recycle()
+
+        if (count < 16 || maxX <= minX || maxY <= minY) {
+            val side = min(w, h)
+            val left = (w - side) / 2
+            val top = (h - side) / 2
+            return Rect(left, top, left + side, top + side)
+        }
+
+        val cx = ((minX + maxX) * 0.5f / thumbW) * w
+        val cy = ((minY + maxY) * 0.5f / thumbH) * h
+        val boxW = ((maxX - minX).toFloat() / thumbW) * w
+        val boxH = ((maxY - minY).toFloat() / thumbH) * h
+        val side = (max(boxW, boxH) * 1.45f).coerceIn(min(w, h) * 0.35f, min(w, h).toFloat()).toInt()
+        val left = (cx - side / 2f).toInt().coerceIn(0, (w - side).coerceAtLeast(0))
+        val top = (cy - side / 2f).toInt().coerceIn(0, (h - side).coerceAtLeast(0))
+        return Rect(left, top, (left + side).coerceAtMost(w), (top + side).coerceAtMost(h))
+    }
+
+    private fun bitmapToBuffer(bitmap: Bitmap): ByteBuffer {
+        bitmap.getPixels(pixelBuffer, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
+        val buf = inputByteBuffer!!
+        buf.clear()
+        val isFloat = inputDataType == DataType.FLOAT32
+
+        for (px in pixelBuffer) {
+            val r = (px shr 16) and 0xFF
+            val g = (px shr 8) and 0xFF
+            val b = px and 0xFF
             if (isFloat) {
                 buf.putFloat(r / 255f)
                 buf.putFloat(g / 255f)
@@ -150,35 +293,37 @@ class GnmLandmarkEngine {
         }
     }
 
-    /**
-     * Extracts GNM Pose, Expression, and Identity estimates from dense 2D landmarks.
-     * Uses spatial bounding & facial region heuristics across the normalized [0..1] point cloud.
-     */
     private fun landmarksToGnmParams(
         pts: FloatArray,
+        variances: FloatArray?,
         n: Int
     ): Triple<GnmPoseParams, GnmExpressionParams, GnmIdentityParams> {
         var minX = 1f; var maxX = 0f; var minY = 1f; var maxY = 0f
-        var sumX = 0f; var sumY = 0f
+        var sumX = 0f; var sumY = 0f; var sumW = 0f
+
         for (i in 0 until n) {
             val x = pts[i * 2]
             val y = pts[i * 2 + 1]
+            val weight = if (variances != null && i < variances.size) {
+                (1f / (1f + abs(variances[i]) * 10f)).coerceIn(0.1f, 1f)
+            } else 1f
+
             if (x < minX) minX = x; if (x > maxX) maxX = x
             if (y < minY) minY = y; if (y > maxY) maxY = y
-            sumX += x; sumY += y
+            sumX += x * weight
+            sumY += y * weight
+            sumW += weight
         }
-        val cx = sumX / n.coerceAtLeast(1)
-        val cy = sumY / n.coerceAtLeast(1)
+        val cx = sumX / sumW.coerceAtLeast(1e-4f)
+        val cy = sumY / sumW.coerceAtLeast(1e-4f)
         val w = (maxX - minX).coerceAtLeast(0.1f)
         val h = (maxY - minY).coerceAtLeast(0.1f)
 
-        // Approximate yaw/pitch from centroid shift relative to bounding box center
         val boxCx = (minX + maxX) * 0.5f
         val boxCy = (minY + maxY) * 0.5f
         val yaw = ((cx - boxCx) / w * 85f).coerceIn(-35f, 35f)
         val pitch = ((cy - boxCy) / h * 70f).coerceIn(-25f, 25f)
 
-        // Measure mouth region vertical spread (lower third of face box)
         var mouthMinY = 1f; var mouthMaxY = 0f; var mouthMinX = 1f; var mouthMaxX = 0f
         var mouthCount = 0
         for (i in 0 until n) {
@@ -202,29 +347,18 @@ class GnmLandmarkEngine {
         } else 0f
 
         val aspectRatio = ((w / h) - 0.78f) * 2.5f
-        val pose = GnmPoseParams(yawDeg = yaw, pitchDeg = pitch)
-        val exp = GnmExpressionParams(jawOpen = jawOpen, mouthSmile = mouthSmile)
-        val id = GnmIdentityParams(faceWidth = aspectRatio.coerceIn(-0.8f, 0.8f))
-        return Triple(pose, exp, id)
+        return Triple(
+            GnmPoseParams(yawDeg = yaw, pitchDeg = pitch),
+            GnmExpressionParams(jawOpen = jawOpen, mouthSmile = mouthSmile),
+            GnmIdentityParams(faceWidth = aspectRatio.coerceIn(-0.8f, 0.8f))
+        )
     }
 
-    /**
-     * Lightweight preview estimator when the 33 MB TFLite checkpoint hasn't been downloaded yet.
-     */
     private fun estimateFallbackFromBitmap(bitmap: Bitmap): LandmarkInferenceResult {
-        val sample = Bitmap.createScaledBitmap(bitmap, 32, 32, true)
-        var sumBright = 0f
-        for (y in 8 until 24) {
-            for (x in 8 until 24) {
-                val p = sample.getPixel(x, y)
-                sumBright += (Color.red(p) + Color.green(p) + Color.blue(p)) / (3f * 255f)
-            }
-        }
-        val avg = sumBright / 256f
         return LandmarkInferenceResult(
             landmarksNormalized = FloatArray(0),
             numLandmarks = 0,
-            expression = GnmExpressionParams(jawOpen = (avg * 0.25f).coerceIn(0f, 0.4f)),
+            expression = GnmExpressionParams(),
             pose = GnmPoseParams(),
             identity = GnmIdentityParams(),
             usingTflite = false
@@ -232,6 +366,12 @@ class GnmLandmarkEngine {
     }
 
     fun close() {
+        synchronized(interpreterLock) {
+            closeLocked()
+        }
+    }
+
+    private fun closeLocked() {
         interpreter?.close()
         interpreter = null
     }

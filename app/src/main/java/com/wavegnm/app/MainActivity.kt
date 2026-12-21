@@ -1,9 +1,13 @@
 package com.wavegnm.app
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -31,7 +35,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.wavegnm.app.gl.GnmGlRenderer
 import com.wavegnm.app.gl.GnmGlSurfaceView
 import com.wavegnm.app.gnm.ModelDownloadState
@@ -70,6 +78,7 @@ fun WaveGnmTheme(content: @Composable () -> Unit) {
 @Composable
 fun WaveGnmScreen(vm: WaveGnmViewModel) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val mode by vm.mode.collectAsState()
     val headState by vm.headState.collectAsState()
     val modelState by vm.modelState.collectAsState()
@@ -82,8 +91,22 @@ fun WaveGnmScreen(vm: WaveGnmViewModel) {
     var showPrivacyDialog by remember { mutableStateOf(false) }
 
     val glRenderer = remember { GnmGlRenderer(vm.meshGenerator) }
+    var glSurfaceView by remember { mutableStateOf<GnmGlSurfaceView?>(null) }
+
     LaunchedEffect(headState) {
         glRenderer.targetState = headState
+    }
+
+    DisposableEffect(lifecycleOwner, glSurfaceView) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> glSurfaceView?.onResume()
+                Lifecycle.Event.ON_PAUSE -> glSurfaceView?.onPause()
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     Scaffold(
@@ -107,7 +130,12 @@ fun WaveGnmScreen(vm: WaveGnmViewModel) {
                     }
                 },
                 actions = {
-                    IconButton(onClick = { vm.resetHeadState() }) {
+                    IconButton(onClick = {
+                        vm.resetHeadState()
+                        glRenderer.orbitYaw = 0f
+                        glRenderer.orbitPitch = 5f
+                        glRenderer.cameraDistance = 2.65f
+                    }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Reset Head")
                     }
                     IconButton(onClick = { showPrivacyDialog = true }) {
@@ -143,91 +171,107 @@ fun WaveGnmScreen(vm: WaveGnmViewModel) {
                 .padding(padding)
                 .background(Color(0xFF0B1020))
         ) {
-            // 1. Model Status Bar (Downloads official google/glr-v4 edge_xxs 33MB TFLite on demand)
             ModelStatusBanner(
                 modelState = modelState,
-                onDownload = { vm.downloadAndLoadModel() }
+                onDownload = { vm.downloadAndLoadModel() },
+                onClearCache = { vm.clearModelCache() }
             )
 
-            // 2. 3D OpenGL ES GNM Head Viewport
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(0.48f)
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0xFF0E162B))
-            ) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx -> GnmGlSurfaceView(ctx, glRenderer) }
-                )
+            // Adaptive Portrait / Landscape+Tablet layout
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val isWide = maxWidth >= 600.dp
 
-                // Render Mode Pills
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    RenderMode.entries.forEach { rm ->
-                        FilterChip(
-                            selected = headState.renderMode == rm,
-                            onClick = { vm.setRenderMode(rm) },
-                            label = { Text(rm.label, fontSize = 11.sp) }
+                val viewport: @Composable (Modifier) -> Unit = { mod ->
+                    Box(
+                        modifier = mod
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xFF0E162B))
+                    ) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                GnmGlSurfaceView(ctx, glRenderer).also { glSurfaceView = it }
+                            }
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            RenderMode.entries.forEach { rm ->
+                                FilterChip(
+                                    selected = headState.renderMode == rm,
+                                    onClick = { vm.setRenderMode(rm) },
+                                    label = { Text(rm.label, fontSize = 11.sp) }
+                                )
+                            }
+                        }
+
+                        FilledTonalIconButton(
+                            onClick = {
+                                vm.exportCurrentMeshObjAsync { intent ->
+                                    intent?.let {
+                                        context.startActivity(
+                                            Intent.createChooser(it, "Export GNM 3D Mesh (.obj)")
+                                        )
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(8.dp)
+                        ) {
+                            Icon(Icons.Default.Share, contentDescription = "Export 3D OBJ")
+                        }
+
+                        Text(
+                            text = "Drag to orbit • Pinch to zoom",
+                            fontSize = 11.sp,
+                            color = Color(0xFF94A3B8),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(6.dp)
                         )
                     }
                 }
 
-                // Export .OBJ quick action
-                FilledTonalIconButton(
-                    onClick = {
-                        vm.exportCurrentMeshObj()?.let { intent ->
-                            context.startActivity(Intent.createChooser(intent, "Export GNM 3D Mesh (.obj)"))
+                val controls: @Composable (Modifier) -> Unit = { mod ->
+                    Box(modifier = mod.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                        when (mode) {
+                            WaveGnmMode.LIVE_CAMERA -> LiveCameraPanel(
+                                lastInference = lastInference,
+                                onFrame = { vm.onLiveCameraFrame(it) }
+                            )
+                            WaveGnmMode.RECONSTRUCT -> ReconstructPanel(
+                                vm = vm,
+                                headState = headState,
+                                status = reconstructStatus,
+                                isProcessing = isProcessingMedia
+                            )
+                            WaveGnmMode.AUDIO_WAVE -> AudioWavePanel(
+                                waveFrame = audioWave,
+                                isRunning = isAudioRunning,
+                                onStartMic = { vm.startAudioWave(useMic = true) },
+                                onStartDemo = { vm.startAudioWave(useMic = false) },
+                                onStop = { vm.stopAudioWave() }
+                            )
                         }
-                    },
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(8.dp)
-                ) {
-                    Icon(Icons.Default.Share, contentDescription = "Export 3D OBJ")
+                    }
                 }
 
-                Text(
-                    text = "Drag to orbit 3D GNM Head",
-                    fontSize = 11.sp,
-                    color = Color(0xFF94A3B8),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(6.dp)
-                )
-            }
-
-            // 3. Mode-Specific Controls
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(0.52f)
-                    .padding(horizontal = 12.dp, vertical = 4.dp)
-            ) {
-                when (mode) {
-                    WaveGnmMode.LIVE_CAMERA -> LiveCameraPanel(
-                        lastInference = lastInference,
-                        onFrame = { vm.onLiveCameraFrame(it) }
-                    )
-                    WaveGnmMode.RECONSTRUCT -> ReconstructPanel(
-                        vm = vm,
-                        headState = headState,
-                        status = reconstructStatus,
-                        isProcessing = isProcessingMedia
-                    )
-                    WaveGnmMode.AUDIO_WAVE -> AudioWavePanel(
-                        waveFrame = audioWave,
-                        isRunning = isAudioRunning,
-                        onStartMic = { vm.startAudioWave(useMic = true) },
-                        onStartDemo = { vm.startAudioWave(useMic = false) },
-                        onStop = { vm.stopAudioWave() }
-                    )
+                if (isWide) {
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        viewport(Modifier.weight(1f).fillMaxHeight())
+                        controls(Modifier.weight(1f).fillMaxHeight())
+                    }
+                } else {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        viewport(Modifier.fillMaxWidth().weight(0.48f))
+                        controls(Modifier.fillMaxWidth().weight(0.52f))
+                    }
                 }
             }
         }
@@ -240,14 +284,12 @@ fun WaveGnmScreen(vm: WaveGnmViewModel) {
             text = {
                 Text(
                     "• 100% On-Device Processing: Camera frames, photos, videos, and microphone audio never leave your device.\n" +
-                    "• Parametric 3D Representation: Uses google/GNM (Apache 2.0 License) statistical head geometry and GLR edge_xxs landmarks.\n" +
+                    "• Parametric 3D Representation: Uses google/GNM (Apache 2.0 License) statistical head concepts and GLR edge_xxs landmarks.\n" +
                     "• No Account / No Tracking: Zero analytics, zero cloud uploads."
                 )
             },
             confirmButton = {
-                TextButton(onClick = { showPrivacyDialog = false }) {
-                    Text("OK")
-                }
+                TextButton(onClick = { showPrivacyDialog = false }) { Text("OK") }
             }
         )
     }
@@ -256,7 +298,8 @@ fun WaveGnmScreen(vm: WaveGnmViewModel) {
 @Composable
 private fun ModelStatusBanner(
     modelState: ModelDownloadState,
-    onDownload: () -> Unit
+    onDownload: () -> Unit,
+    onClearCache: () -> Unit
 ) {
     Surface(
         color = Color(0xFF131B33),
@@ -275,9 +318,7 @@ private fun ModelStatusBanner(
                         color = Color(0xFFCBD5E1),
                         modifier = Modifier.weight(1f)
                     )
-                    TextButton(onClick = onDownload) {
-                        Text("Download GLR")
-                    }
+                    TextButton(onClick = onDownload) { Text("Download GLR") }
                 }
             }
             is ModelDownloadState.Downloading -> {
@@ -296,21 +337,27 @@ private fun ModelStatusBanner(
             }
             is ModelDownloadState.Ready -> {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Icon(
-                        Icons.Default.CheckCircle,
-                        contentDescription = null,
-                        tint = Color(0xFF4ADE80),
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        "GLR edge_xxs TFLite Ready (729 landmarks)",
-                        fontSize = 12.sp,
-                        color = Color(0xFF4ADE80)
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(
+                            Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = Color(0xFF4ADE80),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "GLR edge_xxs Ready (729 pts • #${modelState.sha256Short})",
+                            fontSize = 12.sp,
+                            color = Color(0xFF4ADE80)
+                        )
+                    }
+                    TextButton(onClick = onClearCache) {
+                        Text("Clear", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                    }
                 }
             }
             is ModelDownloadState.Error -> {
@@ -331,6 +378,13 @@ private fun ModelStatusBanner(
     }
 }
 
+private fun openAppSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+        data = Uri.fromParts("package", context.packageName, null)
+    }
+    context.startActivity(intent)
+}
+
 @Composable
 private fun LiveCameraPanel(
     lastInference: com.wavegnm.app.gnm.LandmarkInferenceResult?,
@@ -343,9 +397,18 @@ private fun LiveCameraPanel(
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    var permanentlyDenied by remember { mutableStateOf(false) }
+
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { granted -> hasCameraPerm = granted }
+    ) { granted ->
+        hasCameraPerm = granted
+        if (!granted && context is Activity) {
+            permanentlyDenied = !ActivityCompat.shouldShowRequestPermissionRationale(
+                context, Manifest.permission.CAMERA
+            )
+        }
+    }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = Color(0xFF131B33)),
@@ -359,8 +422,14 @@ private fun LiveCameraPanel(
             ) {
                 Text("Camera permission is needed for Live 3D GNM Face Tracking.")
                 Spacer(Modifier.height(10.dp))
-                Button(onClick = { launcher.launch(Manifest.permission.CAMERA) }) {
-                    Text("Enable Camera")
+                if (permanentlyDenied) {
+                    Button(onClick = { openAppSettings(context) }) {
+                        Text("Open App Settings")
+                    }
+                } else {
+                    Button(onClick = { launcher.launch(Manifest.permission.CAMERA) }) {
+                        Text("Enable Camera")
+                    }
                 }
             }
         } else {
@@ -380,7 +449,7 @@ private fun LiveCameraPanel(
                 ) {
                     Text("Live Telemetry", fontWeight = FontWeight.SemiBold, color = Color(0xFF4CC9F0))
                     Spacer(Modifier.height(8.dp))
-                    val modeText = if (lastInference?.usingTflite == true) "GLR TFLite (729 pts)" else "Preview Estimator"
+                    val modeText = if (lastInference?.usingTflite == true) "GLR TFLite (729 pts)" else "Download GLR 33MB"
                     Text("Engine: $modeText", fontSize = 12.sp)
                     Text("Yaw: ${String.format("%.1f", lastInference?.pose?.yawDeg ?: 0f)}°", fontSize = 12.sp)
                     Text("Pitch: ${String.format("%.1f", lastInference?.pose?.pitchDeg ?: 0f)}°", fontSize = 12.sp)
@@ -498,11 +567,19 @@ private fun AudioWavePanel(
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    var permanentlyDenied by remember { mutableStateOf(false) }
+
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasMicPerm = granted
-        if (granted) onStartMic()
+        if (granted) {
+            onStartMic()
+        } else if (context is Activity) {
+            permanentlyDenied = !ActivityCompat.shouldShowRequestPermissionRationale(
+                context, Manifest.permission.RECORD_AUDIO
+            )
+        }
     }
 
     Card(
@@ -513,13 +590,25 @@ private fun AudioWavePanel(
             modifier = Modifier.fillMaxSize().padding(12.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                "Wave Talk — Audio-Driven GNM Articulation",
-                fontWeight = FontWeight.SemiBold,
-                color = Color(0xFFF72585)
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Wave Talk — Audio Articulation",
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFF72585)
+                )
+                if (isRunning) {
+                    Text(
+                        if (waveFrame.isSpeechActive) "Speech Active" else "Noise Gated",
+                        fontSize = 11.sp,
+                        color = if (waveFrame.isSpeechActive) Color(0xFF4ADE80) else Color(0xFF94A3B8)
+                    )
+                }
+            }
 
-            // 48-bar live waveform canvas
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -545,16 +634,25 @@ private fun AudioWavePanel(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        if (hasMicPerm) onStartMic()
-                        else micLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Default.Mic, contentDescription = null)
-                    Spacer(Modifier.width(4.dp))
-                    Text("Live Mic")
+                if (permanentlyDenied && !hasMicPerm) {
+                    Button(
+                        onClick = { openAppSettings(context) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Mic Settings")
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            if (hasMicPerm) onStartMic()
+                            else micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Mic, contentDescription = null)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Live Mic")
+                    }
                 }
                 OutlinedButton(
                     onClick = onStartDemo,
