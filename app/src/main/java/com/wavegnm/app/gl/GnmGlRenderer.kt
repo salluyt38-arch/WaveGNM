@@ -61,7 +61,7 @@ class GnmGlRenderer(
         varying vec3 vNormal;
         varying vec3 vColor;
         void main() {
-            vNormal = normalize(mat3(uModelMatrix) * aNormal);
+            vNormal = normalize((uModelMatrix * vec4(aNormal, 0.0)).xyz);
             vColor = aColor;
             gl_Position = uMVPMatrix * vec4(aPosition, 1.0);
         }
@@ -239,6 +239,7 @@ class GnmGlSurfaceView(
 
     init {
         setEGLContextClientVersion(2)
+        setEGLConfigChooser(8, 8, 8, 8, 16, 0)
         setRenderer(renderer)
         renderMode = RENDERMODE_CONTINUOUSLY
     }

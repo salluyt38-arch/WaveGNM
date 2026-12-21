@@ -93,10 +93,15 @@ fun CameraPreviewWithLandmarks(
                     imageProxy.close()
                 }
 
-                val selector = if (useFrontCamera) {
+                val hasFront = cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)
+                val hasBack = cameraProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)
+                val useFront = if (useFrontCamera && hasFront) true else !hasBack
+                val selector = if (useFront && hasFront) {
                     CameraSelector.DEFAULT_FRONT_CAMERA
-                } else {
+                } else if (hasBack) {
                     CameraSelector.DEFAULT_BACK_CAMERA
+                } else {
+                    throw IllegalStateException("No camera hardware found on this device.")
                 }
                 cameraProvider.unbindAll()
                 cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)

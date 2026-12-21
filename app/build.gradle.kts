@@ -10,13 +10,13 @@ android {
 
     defaultConfig {
         applicationId = "com.wavegnm.app"
-        minSdk = 26
+        minSdk = 24
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.2.1"
+        versionCode = 5
+        versionName = "1.2.2"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
         }
     }
 
@@ -28,6 +28,8 @@ android {
                 storePassword = System.getenv("WAVEGNM_STORE_PASS") ?: "wavegnm123"
                 keyAlias = "wavegnm"
                 keyPassword = System.getenv("WAVEGNM_KEY_PASS") ?: "wavegnm123"
+                enableV1Signing = true
+                enableV2Signing = true
             }
         }
     }
