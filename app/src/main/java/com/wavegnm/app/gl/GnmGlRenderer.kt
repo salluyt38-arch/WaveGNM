@@ -50,6 +50,7 @@ class GnmGlRenderer(
     private var indexCount: Int = 0
     private var wireIndexCount: Int = 0
     private var lastRenderedState: GnmHeadState? = null
+    private var lastWasRealMesh: Boolean = false
 
     private val vertexShaderCode = """
         uniform mat4 uMVPMatrix;
@@ -114,15 +115,18 @@ class GnmGlRenderer(
     }
 
     override fun onDrawFrame(gl: GL10?) {
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
-        if (program == 0) return
+        try {
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+            if (program == 0) return
 
-        val state = targetState
-        if (state != lastRenderedState || posBuffer == null) {
-            val mesh = meshGenerator.generate(state)
-            uploadBuffers(mesh)
-            lastRenderedState = state
-        }
+            val state = targetState
+            val isReal = meshGenerator.isRealGnmMesh
+            if (state != lastRenderedState || isReal != lastWasRealMesh || posBuffer == null) {
+                val mesh = meshGenerator.generate(state)
+                uploadBuffers(mesh)
+                lastRenderedState = state
+                lastWasRealMesh = isReal
+            }
 
         Matrix.setLookAtM(viewMatrix, 0, 0f, 0f, cameraDistance, 0f, -0.05f, 0f, 0f, 1f, 0f)
         Matrix.setIdentityM(modelMatrix, 0)
@@ -175,6 +179,9 @@ class GnmGlRenderer(
         GLES20.glDisableVertexAttribArray(posHandle)
         GLES20.glDisableVertexAttribArray(normHandle)
         GLES20.glDisableVertexAttribArray(colHandle)
+        } catch (t: Throwable) {
+            Log.e(TAG, "GL draw error", t)
+        }
     }
 
     private fun uploadBuffers(mesh: GnmHeadMeshGenerator.MeshBuffers) {

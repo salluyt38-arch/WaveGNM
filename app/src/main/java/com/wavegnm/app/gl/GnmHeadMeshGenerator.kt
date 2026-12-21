@@ -9,16 +9,15 @@ import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Loads the real exported google/GNM v4 Head mesh (assets/gnm_head_mobile.bin:
- * 17,821 vertices, 35,324 triangles, 7 anatomical regions, 6 identity + 6 expression bases)
- * when Context is provided, with a lightweight procedural fallback for JVM unit tests.
+ * Starts immediately with a lightweight procedural mesh (zero main-thread blocking),
+ * and asynchronously loads the real 17,821-vertex google/GNM v4 Head mesh from
+ * assets/gnm_head_mobile.bin on Dispatchers.IO.
  */
-class GnmHeadMeshGenerator(context: Context? = null) {
+class GnmHeadMeshGenerator {
 
     companion object {
         const val REGION_SKIN = 0
@@ -38,36 +37,35 @@ class GnmHeadMeshGenerator(context: Context? = null) {
         val wireIndices: ShortArray
     )
 
-    private var numVertices: Int = 0
-    private var numTriangles: Int = 0
-    private var numIdBasis: Int = 0
-    private var numExprBasis: Int = 0
+    private class MeshData(
+        val numVertices: Int,
+        val numTriangles: Int,
+        val numIdBasis: Int,
+        val numExprBasis: Int,
+        val templatePositions: FloatArray,
+        val regionIds: ByteArray,
+        val triIndices: ShortArray,
+        val wireIndices: ShortArray,
+        val idBasis: FloatArray,
+        val exprBasis: FloatArray,
+        val isRealGnmMesh: Boolean
+    )
 
-    private lateinit var templatePositions: FloatArray
-    private lateinit var regionIds: ByteArray
-    private lateinit var triIndices: ShortArray
-    private lateinit var wireIndices: ShortArray
-    private lateinit var idBasis: FloatArray
-    private lateinit var exprBasis: FloatArray
+    @Volatile
+    private var activeData: MeshData = createProceduralFallback()
 
-    var isRealGnmMesh: Boolean = false
-        private set
+    val isRealGnmMesh: Boolean
+        get() = activeData.isRealGnmMesh
 
-    init {
-        val loaded = context?.let { ctx ->
-            try {
-                ctx.assets.open("gnm_head_mobile.bin").use { parseGnmBinary(it) }
-            } catch (_: Exception) {
-                false
-            }
-        } ?: false
-
-        if (!loaded) {
-            initProceduralFallback()
+    fun loadFromAssets(context: Context): Boolean {
+        return try {
+            context.assets.open("gnm_head_mobile.bin").use { loadFromStream(it) }
+        } catch (_: Exception) {
+            false
         }
     }
 
-    private fun parseGnmBinary(stream: InputStream): Boolean {
+    fun loadFromStream(stream: InputStream): Boolean {
         val bytes = stream.readBytes()
         if (bytes.size < 20) return false
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -77,34 +75,46 @@ class GnmHeadMeshGenerator(context: Context? = null) {
             buf.get().toInt().toChar() != '1'
         ) return false
 
-        numVertices = buf.int
-        numTriangles = buf.int
-        numIdBasis = buf.int
-        numExprBasis = buf.int
+        val numVertices = buf.int
+        val numTriangles = buf.int
+        val numIdBasis = buf.int
+        val numExprBasis = buf.int
 
-        templatePositions = FloatArray(numVertices * 3)
+        val templatePositions = FloatArray(numVertices * 3)
         buf.asFloatBuffer().get(templatePositions)
         buf.position(buf.position() + numVertices * 3 * 4)
 
-        regionIds = ByteArray(numVertices)
+        val regionIds = ByteArray(numVertices)
         buf.get(regionIds)
 
-        triIndices = ShortArray(numTriangles * 3)
+        val triIndices = ShortArray(numTriangles * 3)
         buf.asShortBuffer().get(triIndices)
         buf.position(buf.position() + numTriangles * 3 * 2)
 
-        idBasis = FloatArray(numIdBasis * numVertices * 3)
+        val idBasis = FloatArray(numIdBasis * numVertices * 3)
         for (i in idBasis.indices) {
             idBasis[i] = halfToFloat(buf.short)
         }
 
-        exprBasis = FloatArray(numExprBasis * numVertices * 3)
+        val exprBasis = FloatArray(numExprBasis * numVertices * 3)
         for (i in exprBasis.indices) {
             exprBasis[i] = halfToFloat(buf.short)
         }
 
-        wireIndices = buildWireframeIndices(triIndices)
-        isRealGnmMesh = true
+        val wireIndices = buildWireframeIndices(triIndices)
+        activeData = MeshData(
+            numVertices = numVertices,
+            numTriangles = numTriangles,
+            numIdBasis = numIdBasis,
+            numExprBasis = numExprBasis,
+            templatePositions = templatePositions,
+            regionIds = regionIds,
+            triIndices = triIndices,
+            wireIndices = wireIndices,
+            idBasis = idBasis,
+            exprBasis = exprBasis,
+            isRealGnmMesh = true
+        )
         return true
     }
 
@@ -130,12 +140,13 @@ class GnmHeadMeshGenerator(context: Context? = null) {
     }
 
     fun generate(state: GnmHeadState): MeshBuffers {
-        val positions = templatePositions.copyOf()
+        val data = activeData
+        val positions = data.templatePositions.copyOf()
         val id = state.identity
         val exp = state.expression
         val mode = state.renderMode
 
-        if (isRealGnmMesh) {
+        if (data.isRealGnmMesh) {
             val idWeights = floatArrayOf(
                 id.faceWidth,
                 id.jawWidth,
@@ -152,28 +163,27 @@ class GnmHeadMeshGenerator(context: Context? = null) {
                 exp.eyeBlinkRight,
                 exp.tongueOut
             )
-            val stride = numVertices * 3
-            for (k in 0 until minOf(numIdBasis, idWeights.size)) {
+            val stride = data.numVertices * 3
+            for (k in 0 until minOf(data.numIdBasis, idWeights.size)) {
                 val w = idWeights[k]
                 if (abs(w) > 1e-4f) {
                     val base = k * stride
                     for (i in 0 until stride) {
-                        positions[i] += w * idBasis[base + i]
+                        positions[i] += w * data.idBasis[base + i]
                     }
                 }
             }
-            for (k in 0 until minOf(numExprBasis, expWeights.size)) {
+            for (k in 0 until minOf(data.numExprBasis, expWeights.size)) {
                 val w = expWeights[k]
                 if (abs(w) > 1e-4f) {
                     val base = k * stride
                     for (i in 0 until stride) {
-                        positions[i] += w * exprBasis[base + i]
+                        positions[i] += w * data.exprBasis[base + i]
                     }
                 }
             }
         } else {
-            // Procedural fallback (used in JVM unit tests without AssetManager)
-            for (i in 0 until numVertices) {
+            for (i in 0 until data.numVertices) {
                 val bx = positions[i * 3]
                 val by = positions[i * 3 + 1]
                 val bz = positions[i * 3 + 2]
@@ -184,22 +194,23 @@ class GnmHeadMeshGenerator(context: Context? = null) {
             }
         }
 
-        val colors = FloatArray(numVertices * 3)
-        for (i in 0 until numVertices) {
-            val c = regionColor(regionIds[i].toInt(), mode)
+        val colors = FloatArray(data.numVertices * 3)
+        for (i in 0 until data.numVertices) {
+            val c = regionColor(data.regionIds[i].toInt(), mode)
             colors[i * 3] = c[0]
             colors[i * 3 + 1] = c[1]
             colors[i * 3 + 2] = c[2]
         }
 
-        val normals = computeVertexNormals(positions, triIndices)
-        return MeshBuffers(positions, normals, colors, triIndices, wireIndices)
+        val normals = computeVertexNormals(positions, data.triIndices)
+        return MeshBuffers(positions, normals, colors, data.triIndices, data.wireIndices)
     }
 
     fun exportToObj(state: GnmHeadState): String {
+        val data = activeData
         val mesh = generate(state)
         val sb = StringBuilder(128 * 1024)
-        sb.appendLine("# WaveGNM 3D Head Export (google/GNM v4 Head, vertices=$numVertices)")
+        sb.appendLine("# WaveGNM 3D Head Export (google/GNM v4 Head, vertices=${data.numVertices})")
         val vCount = mesh.positions.size / 3
         for (i in 0 until vCount) {
             sb.append("v ")
@@ -238,14 +249,14 @@ class GnmHeadMeshGenerator(context: Context? = null) {
         return wire
     }
 
-    private fun initProceduralFallback() {
+    private fun createProceduralFallback(): MeshData {
         val latSteps = 28
         val lonSteps = 32
         val rows = latSteps + 1
         val cols = lonSteps + 1
-        numVertices = rows * cols
-        templatePositions = FloatArray(numVertices * 3)
-        regionIds = ByteArray(numVertices)
+        val numVertices = rows * cols
+        val templatePositions = FloatArray(numVertices * 3)
+        val regionIds = ByteArray(numVertices)
 
         for (r in 0..latSteps) {
             val theta = (r.toFloat() / latSteps) * PI.toFloat()
@@ -268,14 +279,20 @@ class GnmHeadMeshGenerator(context: Context? = null) {
                 idxList.add(i1.toShort()); idxList.add(i2.toShort()); idxList.add(i3.toShort())
             }
         }
-        triIndices = idxList.toShortArray()
-        numTriangles = triIndices.size / 3
-        wireIndices = buildWireframeIndices(triIndices)
-        numIdBasis = 0
-        numExprBasis = 0
-        idBasis = FloatArray(0)
-        exprBasis = FloatArray(0)
-        isRealGnmMesh = false
+        val triIndices = idxList.toShortArray()
+        return MeshData(
+            numVertices = numVertices,
+            numTriangles = triIndices.size / 3,
+            numIdBasis = 0,
+            numExprBasis = 0,
+            templatePositions = templatePositions,
+            regionIds = regionIds,
+            triIndices = triIndices,
+            wireIndices = buildWireframeIndices(triIndices),
+            idBasis = FloatArray(0),
+            exprBasis = FloatArray(0),
+            isRealGnmMesh = false
+        )
     }
 
     private fun computeVertexNormals(positions: FloatArray, indices: ShortArray): FloatArray {

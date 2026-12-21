@@ -34,7 +34,7 @@ import kotlin.math.max
 
 class WaveGnmViewModel(application: Application) : AndroidViewModel(application) {
 
-    val meshGenerator = GnmHeadMeshGenerator(application)
+    val meshGenerator = GnmHeadMeshGenerator()
     private val modelManager = GnmModelManager(application)
     private val landmarkEngine = GnmLandmarkEngine()
     private val audioWaveDriver = AudioWaveDriver()
@@ -64,8 +64,12 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
     val isAudioRunning: StateFlow<Boolean> = _isAudioRunning.asStateFlow()
 
     init {
-        modelManager.getModelFileOrNull()?.let { file ->
-            viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (meshGenerator.loadFromAssets(getApplication())) {
+                // Trigger a state refresh so GL renderer picks up the real 17.8K GNM mesh
+                _headState.update { it.copy() }
+            }
+            modelManager.getModelFileOrNull()?.let { file ->
                 landmarkEngine.loadModel(file, modelManager.getMetadataFileOrNull())
             }
         }

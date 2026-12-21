@@ -42,14 +42,27 @@ class GnmLandmarkEngine {
         const val INPUT_SIZE = 448
     }
 
-    private val faceDetector = FaceDetection.getClient(
-        FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
-            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
-            .setMinFaceSize(0.15f)
-            .build()
-    )
+    @Volatile
+    private var faceDetector: com.google.mlkit.vision.face.FaceDetector? = null
+    private var detectorInitAttempted = false
+
+    private fun getOrCreateFaceDetector(): com.google.mlkit.vision.face.FaceDetector? {
+        if (faceDetector != null) return faceDetector
+        if (detectorInitAttempted) return null
+        detectorInitAttempted = true
+        return try {
+            FaceDetection.getClient(
+                FaceDetectorOptions.Builder()
+                    .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+                    .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+                    .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
+                    .setMinFaceSize(0.15f)
+                    .build()
+            ).also { faceDetector = it }
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     private val interpreterLock = Any()
     private var interpreter: Interpreter? = null
@@ -205,11 +218,12 @@ class GnmLandmarkEngine {
     }
 
     private fun detectPrimaryFace(bitmap: Bitmap): Face? {
+        val detector = getOrCreateFaceDetector() ?: return null
         return try {
             val image = InputImage.fromBitmap(bitmap, 0)
-            val faces = Tasks.await(faceDetector.process(image), 250, TimeUnit.MILLISECONDS)
+            val faces = Tasks.await(detector.process(image), 250, TimeUnit.MILLISECONDS)
             faces.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
@@ -417,7 +431,11 @@ class GnmLandmarkEngine {
 
     fun close() {
         synchronized(interpreterLock) { closeLocked() }
-        faceDetector.close()
+        try {
+            faceDetector?.close()
+        } catch (_: Throwable) {
+        }
+        faceDetector = null
     }
 
     private fun closeLocked() {
