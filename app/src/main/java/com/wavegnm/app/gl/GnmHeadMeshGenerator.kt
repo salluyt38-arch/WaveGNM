@@ -1,38 +1,33 @@
 package com.wavegnm.app.gl
 
-import com.wavegnm.app.model.GnmExpressionParams
+import android.content.Context
 import com.wavegnm.app.model.GnmHeadState
-import com.wavegnm.app.model.GnmIdentityParams
 import com.wavegnm.app.model.RenderMode
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
-import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Generates an anatomically structured 3D GNM Head mesh with separate UDIM-aligned parts:
- * - Skin (cranium, face, nose, lips, jaw, neck)
- * - Left & Right Eyeballs (sclera, iris, pupil)
- * - Upper & Lower Teeth
- * - Articulated Tongue
- *
- * Designed to mirror google/GNM's disentangled Identity + Expression + Pose parameterization
- * on-device at 60 FPS without Python/JAX overhead.
+ * Loads the real exported google/GNM v4 Head mesh (assets/gnm_head_mobile.bin:
+ * 17,821 vertices, 35,324 triangles, 7 anatomical regions, 6 identity + 6 expression bases)
+ * when Context is provided, with a lightweight procedural fallback for JVM unit tests.
  */
-class GnmHeadMeshGenerator {
+class GnmHeadMeshGenerator(context: Context? = null) {
 
     companion object {
-        const val LAT_STEPS = 44
-        const val LON_STEPS = 48
         const val REGION_SKIN = 0
         const val REGION_EYE_SCLERA = 1
         const val REGION_EYE_IRIS = 2
         const val REGION_EYE_PUPIL = 3
         const val REGION_TEETH = 4
-        const val REGION_TONGUE = 5
+        const val REGION_GUMS = 5
+        const val REGION_TONGUE = 6
     }
 
     data class MeshBuffers(
@@ -43,185 +38,168 @@ class GnmHeadMeshGenerator {
         val wireIndices: ShortArray
     )
 
-    private val skinBasePositions: FloatArray
-    private val skinIndices: ShortArray
-    private val eyeTemplatePositions: FloatArray
-    private val eyeRegionIds: IntArray
-    private val eyeIndices: ShortArray
-    private val teethPositions: FloatArray
-    private val teethIndices: ShortArray
-    private val tonguePositions: FloatArray
-    private val tongueIndices: ShortArray
+    private var numVertices: Int = 0
+    private var numTriangles: Int = 0
+    private var numIdBasis: Int = 0
+    private var numExprBasis: Int = 0
+
+    private lateinit var templatePositions: FloatArray
+    private lateinit var regionIds: ByteArray
+    private lateinit var triIndices: ShortArray
+    private lateinit var wireIndices: ShortArray
+    private lateinit var idBasis: FloatArray
+    private lateinit var exprBasis: FloatArray
+
+    var isRealGnmMesh: Boolean = false
+        private set
 
     init {
-        val (sPos, sIdx) = buildBaseHeadGrid()
-        skinBasePositions = sPos
-        skinIndices = sIdx
+        val loaded = context?.let { ctx ->
+            try {
+                ctx.assets.open("gnm_head_mobile.bin").use { parseGnmBinary(it) }
+            } catch (_: Exception) {
+                false
+            }
+        } ?: false
 
-        val (ePos, eReg, eIdx) = buildEyeballGrid()
-        eyeTemplatePositions = ePos
-        eyeRegionIds = eReg
-        eyeIndices = eIdx
+        if (!loaded) {
+            initProceduralFallback()
+        }
+    }
 
-        val (tPos, tIdx) = buildTeethArc()
-        teethPositions = tPos
-        teethIndices = tIdx
+    private fun parseGnmBinary(stream: InputStream): Boolean {
+        val bytes = stream.readBytes()
+        if (bytes.size < 20) return false
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        if (buf.get().toInt().toChar() != 'G' ||
+            buf.get().toInt().toChar() != 'N' ||
+            buf.get().toInt().toChar() != 'M' ||
+            buf.get().toInt().toChar() != '1'
+        ) return false
 
-        val (tgPos, tgIdx) = buildTongueMesh()
-        tonguePositions = tgPos
-        tongueIndices = tgIdx
+        numVertices = buf.int
+        numTriangles = buf.int
+        numIdBasis = buf.int
+        numExprBasis = buf.int
+
+        templatePositions = FloatArray(numVertices * 3)
+        buf.asFloatBuffer().get(templatePositions)
+        buf.position(buf.position() + numVertices * 3 * 4)
+
+        regionIds = ByteArray(numVertices)
+        buf.get(regionIds)
+
+        triIndices = ShortArray(numTriangles * 3)
+        buf.asShortBuffer().get(triIndices)
+        buf.position(buf.position() + numTriangles * 3 * 2)
+
+        idBasis = FloatArray(numIdBasis * numVertices * 3)
+        for (i in idBasis.indices) {
+            idBasis[i] = halfToFloat(buf.short)
+        }
+
+        exprBasis = FloatArray(numExprBasis * numVertices * 3)
+        for (i in exprBasis.indices) {
+            exprBasis[i] = halfToFloat(buf.short)
+        }
+
+        wireIndices = buildWireframeIndices(triIndices)
+        isRealGnmMesh = true
+        return true
+    }
+
+    private fun halfToFloat(hbits: Short): Float {
+        val h = hbits.toInt() and 0xFFFF
+        val sign = (h and 0x8000) shl 16
+        val exp = (h and 0x7C00) shr 10
+        val mant = h and 0x03FF
+        if (exp == 0) {
+            if (mant == 0) return java.lang.Float.intBitsToFloat(sign)
+            var m = mant
+            var e = 127 - 14
+            while ((m and 0x0400) == 0) {
+                m = m shl 1
+                e--
+            }
+            m = m and 0x03FF
+            return java.lang.Float.intBitsToFloat(sign or (e shl 23) or (m shl 13))
+        } else if (exp == 31) {
+            return java.lang.Float.intBitsToFloat(sign or 0x7F800000 or (mant shl 13))
+        }
+        return java.lang.Float.intBitsToFloat(sign or ((exp + (127 - 15)) shl 23) or (mant shl 13))
     }
 
     fun generate(state: GnmHeadState): MeshBuffers {
+        val positions = templatePositions.copyOf()
         val id = state.identity
         val exp = state.expression
         val mode = state.renderMode
 
-        val skinCount = skinBasePositions.size / 3
-        val eyeCount = eyeTemplatePositions.size / 3
-        val teethCount = teethPositions.size / 3
-        val tongueCount = tonguePositions.size / 3
+        if (isRealGnmMesh) {
+            val idWeights = floatArrayOf(
+                id.faceWidth,
+                id.jawWidth,
+                id.noseProminence,
+                id.browRidge,
+                id.faceLength,
+                0f
+            )
+            val expWeights = floatArrayOf(
+                exp.jawOpen,
+                exp.mouthSmile,
+                exp.mouthFunnel,
+                exp.eyeBlinkLeft,
+                exp.eyeBlinkRight,
+                exp.tongueOut
+            )
+            val stride = numVertices * 3
+            for (k in 0 until minOf(numIdBasis, idWeights.size)) {
+                val w = idWeights[k]
+                if (abs(w) > 1e-4f) {
+                    val base = k * stride
+                    for (i in 0 until stride) {
+                        positions[i] += w * idBasis[base + i]
+                    }
+                }
+            }
+            for (k in 0 until minOf(numExprBasis, expWeights.size)) {
+                val w = expWeights[k]
+                if (abs(w) > 1e-4f) {
+                    val base = k * stride
+                    for (i in 0 until stride) {
+                        positions[i] += w * exprBasis[base + i]
+                    }
+                }
+            }
+        } else {
+            // Procedural fallback (used in JVM unit tests without AssetManager)
+            for (i in 0 until numVertices) {
+                val bx = positions[i * 3]
+                val by = positions[i * 3 + 1]
+                val bz = positions[i * 3 + 2]
+                positions[i * 3] = bx * (1f + id.faceWidth * 0.14f)
+                positions[i * 3 + 1] = by * (1f + id.faceLength * 0.10f) -
+                    (if (by < -0.18f && bz > 0.25f) exp.jawOpen * 0.14f else 0f)
+                positions[i * 3 + 2] = bz
+            }
+        }
 
-        val totalVerts = skinCount + eyeCount * 2 + teethCount * 2 + tongueCount
-        val positions = FloatArray(totalVerts * 3)
-        val colors = FloatArray(totalVerts * 3)
-
-        // 1. Deform Skin with Identity + Expression
-        for (i in 0 until skinCount) {
-            val bx = skinBasePositions[i * 3]
-            val by = skinBasePositions[i * 3 + 1]
-            val bz = skinBasePositions[i * 3 + 2]
-            val deformed = deformSkinVertex(bx, by, bz, id, exp)
-            positions[i * 3] = deformed[0]
-            positions[i * 3 + 1] = deformed[1]
-            positions[i * 3 + 2] = deformed[2]
-
-            val c = regionColor(REGION_SKIN, mode)
+        val colors = FloatArray(numVertices * 3)
+        for (i in 0 until numVertices) {
+            val c = regionColor(regionIds[i].toInt(), mode)
             colors[i * 3] = c[0]
             colors[i * 3 + 1] = c[1]
             colors[i * 3 + 2] = c[2]
         }
 
-        var vOffset = skinCount
-        val gazeYaw = Math.toRadians(state.pose.gazeYawDeg.toDouble()).toFloat()
-        val gazePitch = Math.toRadians(state.pose.gazePitchDeg.toDouble()).toFloat()
-        val eyeOffsetX = 0.23f * (1f + id.faceWidth * 0.10f)
-        val eyeOffsetY = 0.14f
-        val eyeOffsetZ = 0.56f
-
-        // 2. Left & Right Eyeballs
-        for (side in intArrayOf(-1, 1)) {
-            val cx = side * eyeOffsetX
-            for (i in 0 until eyeCount) {
-                val ex = eyeTemplatePositions[i * 3]
-                val ey = eyeTemplatePositions[i * 3 + 1]
-                val ez = eyeTemplatePositions[i * 3 + 2]
-                // Rotate eyeball by gaze
-                val rx1 = ex * cos(gazeYaw) + ez * sin(gazeYaw)
-                val rz1 = -ex * sin(gazeYaw) + ez * cos(gazeYaw)
-                val ry2 = ey * cos(gazePitch) - rz1 * sin(gazePitch)
-                val rz2 = ey * sin(gazePitch) + rz1 * cos(gazePitch)
-
-                val idx = vOffset + i
-                positions[idx * 3] = cx + rx1
-                positions[idx * 3 + 1] = eyeOffsetY + ry2
-                positions[idx * 3 + 2] = eyeOffsetZ + rz2
-
-                val c = regionColor(eyeRegionIds[i], mode)
-                colors[idx * 3] = c[0]
-                colors[idx * 3 + 1] = c[1]
-                colors[idx * 3 + 2] = c[2]
-            }
-            vOffset += eyeCount
-        }
-
-        // 3. Upper & Lower Teeth (lower teeth articulate with jawOpen)
-        val jawDrop = exp.jawOpen * 0.13f
-        for (isLower in booleanArrayOf(false, true)) {
-            val yShift = if (isLower) -0.255f - jawDrop else -0.175f
-            val zShift = if (isLower) 0.54f - exp.jawOpen * 0.03f else 0.56f
-            for (i in 0 until teethCount) {
-                val idx = vOffset + i
-                positions[idx * 3] = teethPositions[i * 3]
-                positions[idx * 3 + 1] = teethPositions[i * 3 + 1] + yShift
-                positions[idx * 3 + 2] = teethPositions[i * 3 + 2] + zShift
-                val c = regionColor(REGION_TEETH, mode)
-                colors[idx * 3] = c[0]
-                colors[idx * 3 + 1] = c[1]
-                colors[idx * 3 + 2] = c[2]
-            }
-            vOffset += teethCount
-        }
-
-        // 4. Articulated Tongue
-        val tongueExt = exp.tongueOut * 0.14f
-        val tongueDrop = -0.24f - jawDrop * 0.7f
-        for (i in 0 until tongueCount) {
-            val idx = vOffset + i
-            positions[idx * 3] = tonguePositions[i * 3]
-            positions[idx * 3 + 1] = tonguePositions[i * 3 + 1] + tongueDrop
-            positions[idx * 3 + 2] = tonguePositions[i * 3 + 2] + 0.45f + tongueExt
-            val c = regionColor(REGION_TONGUE, mode)
-            colors[idx * 3] = c[0]
-            colors[idx * 3 + 1] = c[1]
-            colors[idx * 3 + 2] = c[2]
-        }
-
-        // Combine all indices with vertex offsets
-        val totalIndices = skinIndices.size + eyeIndices.size * 2 + teethIndices.size * 2 + tongueIndices.size
-        val indices = ShortArray(totalIndices)
-        var iOffset = 0
-        var baseV = 0
-
-        System.arraycopy(skinIndices, 0, indices, iOffset, skinIndices.size)
-        iOffset += skinIndices.size
-        baseV += skinCount
-
-        for (side in 0..1) {
-            for (k in eyeIndices.indices) {
-                indices[iOffset + k] = (eyeIndices[k].toInt() + baseV).toShort()
-            }
-            iOffset += eyeIndices.size
-            baseV += eyeCount
-        }
-
-        for (jaw in 0..1) {
-            for (k in teethIndices.indices) {
-                indices[iOffset + k] = (teethIndices[k].toInt() + baseV).toShort()
-            }
-            iOffset += teethIndices.size
-            baseV += teethCount
-        }
-
-        for (k in tongueIndices.indices) {
-            indices[iOffset + k] = (tongueIndices[k].toInt() + baseV).toShort()
-        }
-
-        val normals = computeVertexNormals(positions, indices)
-        val wireIndices = buildWireframeIndices(indices)
-        return MeshBuffers(positions, normals, colors, indices, wireIndices)
-    }
-
-    private fun buildWireframeIndices(triIndices: ShortArray): ShortArray {
-        val wire = ShortArray(triIndices.size * 2)
-        var w = 0
-        for (i in triIndices.indices step 3) {
-            val a = triIndices[i]
-            val b = triIndices[i + 1]
-            val c = triIndices[i + 2]
-            wire[w++] = a; wire[w++] = b
-            wire[w++] = b; wire[w++] = c
-            wire[w++] = c; wire[w++] = a
-        }
-        return wire
+        val normals = computeVertexNormals(positions, triIndices)
+        return MeshBuffers(positions, normals, colors, triIndices, wireIndices)
     }
 
     fun exportToObj(state: GnmHeadState): String {
         val mesh = generate(state)
-        val sb = StringBuilder(65536)
-        sb.appendLine("# WaveGNM 3D Head Export (GNM Parametric Topology)")
-        sb.appendLine("# Identity: width=${state.identity.faceWidth}, jaw=${state.identity.jawWidth}, nose=${state.identity.noseProminence}")
-        sb.appendLine("# Expression: jawOpen=${state.expression.jawOpen}, smile=${state.expression.mouthSmile}, tongue=${state.expression.tongueOut}")
+        val sb = StringBuilder(128 * 1024)
+        sb.appendLine("# WaveGNM 3D Head Export (google/GNM v4 Head, vertices=$numVertices)")
         val vCount = mesh.positions.size / 3
         for (i in 0 until vCount) {
             sb.append("v ")
@@ -236,9 +214,9 @@ class GnmHeadMeshGenerator {
                 .append(mesh.normals[i * 3 + 2]).append('\n')
         }
         for (i in mesh.indices.indices step 3) {
-            val a = mesh.indices[i].toInt() + 1
-            val b = mesh.indices[i + 1].toInt() + 1
-            val c = mesh.indices[i + 2].toInt() + 1
+            val a = (mesh.indices[i].toInt() and 0xFFFF) + 1
+            val b = (mesh.indices[i + 1].toInt() and 0xFFFF) + 1
+            val c = (mesh.indices[i + 2].toInt() and 0xFFFF) + 1
             sb.append("f ").append(a).append("//").append(a).append(' ')
                 .append(b).append("//").append(b).append(' ')
                 .append(c).append("//").append(c).append('\n')
@@ -246,187 +224,42 @@ class GnmHeadMeshGenerator {
         return sb.toString()
     }
 
-    private fun deformSkinVertex(
-        bx: Float,
-        by: Float,
-        bz: Float,
-        id: GnmIdentityParams,
-        exp: GnmExpressionParams
-    ): FloatArray {
-        var x = bx * (1f + id.faceWidth * 0.14f)
-        var y = by * (1f + id.faceLength * 0.10f)
-        var z = bz
-
-        // Jaw width identity
-        if (y < -0.15f && z > -0.1f) {
-            val jawMask = ((-0.15f - y) / 0.55f).coerceIn(0f, 1f)
-            x *= (1f + id.jawWidth * 0.16f * jawMask)
+    private fun buildWireframeIndices(indices: ShortArray): ShortArray {
+        val wire = ShortArray(indices.size * 2)
+        var w = 0
+        for (i in indices.indices step 3) {
+            val a = indices[i]
+            val b = indices[i + 1]
+            val c = indices[i + 2]
+            wire[w++] = a; wire[w++] = b
+            wire[w++] = b; wire[w++] = c
+            wire[w++] = c; wire[w++] = a
         }
-
-        // Nose prominence identity
-        val noseDist = gauss2(x, y, 0f, -0.02f, 0.12f, 0.14f)
-        if (z > 0.35f) {
-            z += id.noseProminence * 0.08f * noseDist
-        }
-
-        // Brow ridge identity + expression
-        val browMask = gauss2(abs(x), y, 0.20f, 0.27f, 0.18f, 0.08f)
-        if (z > 0.3f) {
-            z += id.browRidge * 0.05f * browMask
-            y += exp.browRaise * 0.055f * browMask
-        }
-
-        // Eye sockets / blinking
-        if (z > 0.35f) {
-            val leftEye = gauss2(x, y, -0.23f, 0.14f, 0.11f, 0.06f)
-            val rightEye = gauss2(x, y, 0.23f, 0.14f, 0.11f, 0.06f)
-            if (y > 0.14f) {
-                y -= exp.eyeBlinkLeft * 0.055f * leftEye
-                y -= exp.eyeBlinkRight * 0.055f * rightEye
-            }
-        }
-
-        // Mouth & Jaw articulation
-        if (z > 0.25f) {
-            val lowerJawMask = smoothStep(-0.18f, -0.52f, y)
-            y -= exp.jawOpen * 0.14f * lowerJawMask
-            z -= exp.jawOpen * 0.035f * lowerJawMask
-
-            // Smile lifts mouth corners outward and upward
-            val cornerMask = gauss2(abs(x), y, 0.16f, -0.22f, 0.09f, 0.07f)
-            y += exp.mouthSmile * 0.065f * cornerMask
-            x += kotlin.math.sign(x) * exp.mouthSmile * 0.045f * cornerMask
-
-            // Mouth funnel pushes lips forward and narrows corners
-            val lipMask = gauss2(x, y, 0f, -0.22f, 0.18f, 0.09f)
-            z += exp.mouthFunnel * 0.065f * lipMask
-            x -= kotlin.math.sign(x) * exp.mouthFunnel * 0.035f * lipMask
-        }
-
-        return floatArrayOf(x, y, z)
+        return wire
     }
 
-    private fun buildBaseHeadGrid(): Pair<FloatArray, ShortArray> {
-        val rows = LAT_STEPS + 1
-        val cols = LON_STEPS + 1
-        val verts = FloatArray(rows * cols * 3)
+    private fun initProceduralFallback() {
+        val latSteps = 28
+        val lonSteps = 32
+        val rows = latSteps + 1
+        val cols = lonSteps + 1
+        numVertices = rows * cols
+        templatePositions = FloatArray(numVertices * 3)
+        regionIds = ByteArray(numVertices)
 
-        for (r in 0..LAT_STEPS) {
-            val v = r.toFloat() / LAT_STEPS
-            val theta = v * PI.toFloat() // 0 (top) to PI (bottom)
-            val sinT = sin(theta)
-            val cosT = cos(theta)
-
-            for (c in 0..LON_STEPS) {
-                val u = c.toFloat() / LON_STEPS
-                val phi = (u - 0.5f) * 2f * PI.toFloat() // 0 = front (+Z)
-                val sinP = sin(phi)
-                val cosP = cos(phi)
-
-                // Base cranial ellipsoid
-                var x = 0.62f * sinT * sinP
-                var y = 0.80f * cosT
-                var z = 0.70f * sinT * cosP
-
-                // Taper lower jaw & chin
-                if (y < 0f && z > -0.1f) {
-                    val jawFactor = (-y / 0.80f).coerceIn(0f, 1f)
-                    x *= (1f - 0.28f * jawFactor)
-                    z *= (1f - 0.10f * jawFactor)
-                }
-
-                // Neck cylinder transition at bottom
-                if (y < -0.58f) {
-                    val neckT = ((-0.58f - y) / 0.22f).coerceIn(0f, 1f)
-                    x *= (1f - 0.25f * neckT)
-                    z = z * (1f - 0.30f * neckT) - 0.08f * neckT
-                }
-
-                // Anatomical facial sculpting on front (+Z)
-                if (z > 0.15f) {
-                    // Eye sockets indentation
-                    val lSocket = gauss2(x, y, -0.23f, 0.14f, 0.10f, 0.065f)
-                    val rSocket = gauss2(x, y, 0.23f, 0.14f, 0.10f, 0.065f)
-                    z -= 0.095f * (lSocket + rSocket)
-
-                    // Nose bridge & tip
-                    val noseBridge = gauss2(x, y, 0f, 0.04f, 0.07f, 0.15f)
-                    val noseTip = gauss2(x, y, 0f, -0.06f, 0.085f, 0.065f)
-                    z += 0.13f * noseBridge + 0.14f * noseTip
-
-                    // Cheekbones
-                    val lCheek = gauss2(x, y, -0.28f, -0.02f, 0.12f, 0.10f)
-                    val rCheek = gauss2(x, y, 0.28f, -0.02f, 0.12f, 0.10f)
-                    z += 0.055f * (lCheek + rCheek)
-
-                    // Upper & lower lips + oral cavity recess
-                    val upperLip = gauss2(x, y, 0f, -0.18f, 0.14f, 0.032f)
-                    val lowerLip = gauss2(x, y, 0f, -0.255f, 0.12f, 0.032f)
-                    val mouthOpening = gauss2(x, y, 0f, -0.218f, 0.13f, 0.022f)
-                    z += 0.065f * (upperLip + lowerLip) - 0.10f * mouthOpening
-
-                    // Chin
-                    val chin = gauss2(x, y, 0f, -0.42f, 0.13f, 0.09f)
-                    z += 0.07f * chin
-                }
-
+        for (r in 0..latSteps) {
+            val theta = (r.toFloat() / latSteps) * PI.toFloat()
+            for (c in 0..lonSteps) {
+                val phi = ((c.toFloat() / lonSteps) - 0.5f) * 2f * PI.toFloat()
                 val idx = (r * cols + c) * 3
-                verts[idx] = x
-                verts[idx + 1] = y
-                verts[idx + 2] = z
+                templatePositions[idx] = 0.62f * sin(theta) * sin(phi)
+                templatePositions[idx + 1] = 0.80f * cos(theta)
+                templatePositions[idx + 2] = 0.70f * sin(theta) * cos(phi)
             }
         }
-
-        val idxList = ArrayList<Short>(LAT_STEPS * LON_STEPS * 6)
-        for (r in 0 until LAT_STEPS) {
-            for (c in 0 until LON_STEPS) {
-                val i0 = r * cols + c
-                val i1 = i0 + 1
-                val i2 = (r + 1) * cols + c
-                val i3 = i2 + 1
-                idxList.add(i0.toShort())
-                idxList.add(i2.toShort())
-                idxList.add(i1.toShort())
-                idxList.add(i1.toShort())
-                idxList.add(i2.toShort())
-                idxList.add(i3.toShort())
-            }
-        }
-        return verts to idxList.toShortArray()
-    }
-
-    private fun buildEyeballGrid(): Triple<FloatArray, IntArray, ShortArray> {
-        val lat = 14
-        val lon = 18
-        val radius = 0.088f
-        val rows = lat + 1
-        val cols = lon + 1
-        val verts = FloatArray(rows * cols * 3)
-        val regions = IntArray(rows * cols)
-
-        for (r in 0..lat) {
-            val theta = (r.toFloat() / lat) * PI.toFloat()
-            for (c in 0..lon) {
-                val phi = ((c.toFloat() / lon) - 0.5f) * 2f * PI.toFloat()
-                val x = radius * sin(theta) * sin(phi)
-                val y = radius * cos(theta)
-                val z = radius * sin(theta) * cos(phi)
-                val vIdx = r * cols + c
-                verts[vIdx * 3] = x
-                verts[vIdx * 3 + 1] = y
-                verts[vIdx * 3 + 2] = z
-
-                val frontDist = sqrt(x * x + y * y)
-                regions[vIdx] = when {
-                    z > 0f && frontDist < radius * 0.22f -> REGION_EYE_PUPIL
-                    z > 0f && frontDist < radius * 0.48f -> REGION_EYE_IRIS
-                    else -> REGION_EYE_SCLERA
-                }
-            }
-        }
-        val idxList = ArrayList<Short>(lat * lon * 6)
-        for (r in 0 until lat) {
-            for (c in 0 until lon) {
+        val idxList = ArrayList<Short>(latSteps * lonSteps * 6)
+        for (r in 0 until latSteps) {
+            for (c in 0 until lonSteps) {
                 val i0 = r * cols + c
                 val i1 = i0 + 1
                 val i2 = (r + 1) * cols + c
@@ -435,69 +268,22 @@ class GnmHeadMeshGenerator {
                 idxList.add(i1.toShort()); idxList.add(i2.toShort()); idxList.add(i3.toShort())
             }
         }
-        return Triple(verts, regions, idxList.toShortArray())
-    }
-
-    private fun buildTeethArc(): Pair<FloatArray, ShortArray> {
-        val segs = 10
-        val verts = FloatArray((segs + 1) * 2 * 3)
-        for (i in 0..segs) {
-            val t = (i.toFloat() / segs - 0.5f) * 1.4f
-            val x = 0.14f * sin(t)
-            val z = 0.06f * cos(t)
-            val topIdx = i * 2
-            val botIdx = i * 2 + 1
-            verts[topIdx * 3] = x; verts[topIdx * 3 + 1] = 0.018f; verts[topIdx * 3 + 2] = z
-            verts[botIdx * 3] = x; verts[botIdx * 3 + 1] = -0.018f; verts[botIdx * 3 + 2] = z
-        }
-        val idxList = ArrayList<Short>(segs * 6)
-        for (i in 0 until segs) {
-            val t0 = i * 2
-            val b0 = i * 2 + 1
-            val t1 = (i + 1) * 2
-            val b1 = (i + 1) * 2 + 1
-            idxList.add(t0.toShort()); idxList.add(b0.toShort()); idxList.add(t1.toShort())
-            idxList.add(t1.toShort()); idxList.add(b0.toShort()); idxList.add(b1.toShort())
-        }
-        return verts to idxList.toShortArray()
-    }
-
-    private fun buildTongueMesh(): Pair<FloatArray, ShortArray> {
-        val lat = 8
-        val lon = 10
-        val rows = lat + 1
-        val cols = lon + 1
-        val verts = FloatArray(rows * cols * 3)
-        for (r in 0..lat) {
-            val theta = (r.toFloat() / lat) * PI.toFloat()
-            for (c in 0..lon) {
-                val phi = ((c.toFloat() / lon) - 0.5f) * 2f * PI.toFloat()
-                val vIdx = r * cols + c
-                verts[vIdx * 3] = 0.09f * sin(theta) * sin(phi)
-                verts[vIdx * 3 + 1] = 0.025f * cos(theta)
-                verts[vIdx * 3 + 2] = 0.14f * sin(theta) * cos(phi)
-            }
-        }
-        val idxList = ArrayList<Short>(lat * lon * 6)
-        for (r in 0 until lat) {
-            for (c in 0 until lon) {
-                val i0 = r * cols + c
-                val i1 = i0 + 1
-                val i2 = (r + 1) * cols + c
-                val i3 = i2 + 1
-                idxList.add(i0.toShort()); idxList.add(i2.toShort()); idxList.add(i1.toShort())
-                idxList.add(i1.toShort()); idxList.add(i2.toShort()); idxList.add(i3.toShort())
-            }
-        }
-        return verts to idxList.toShortArray()
+        triIndices = idxList.toShortArray()
+        numTriangles = triIndices.size / 3
+        wireIndices = buildWireframeIndices(triIndices)
+        numIdBasis = 0
+        numExprBasis = 0
+        idBasis = FloatArray(0)
+        exprBasis = FloatArray(0)
+        isRealGnmMesh = false
     }
 
     private fun computeVertexNormals(positions: FloatArray, indices: ShortArray): FloatArray {
         val normals = FloatArray(positions.size)
         for (i in indices.indices step 3) {
-            val i0 = indices[i].toInt() * 3
-            val i1 = indices[i + 1].toInt() * 3
-            val i2 = indices[i + 2].toInt() * 3
+            val i0 = (indices[i].toInt() and 0xFFFF) * 3
+            val i1 = (indices[i + 1].toInt() and 0xFFFF) * 3
+            val i2 = (indices[i + 2].toInt() and 0xFFFF) * 3
             val ax = positions[i1] - positions[i0]
             val ay = positions[i1 + 1] - positions[i0 + 1]
             val az = positions[i1 + 2] - positions[i0 + 2]
@@ -527,12 +313,13 @@ class GnmHeadMeshGenerator {
     private fun regionColor(region: Int, mode: RenderMode): FloatArray {
         if (mode == RenderMode.ANATOMY) {
             return when (region) {
-                REGION_SKIN -> floatArrayOf(0.28f, 0.72f, 0.95f)       // UDIM 1001
-                REGION_EYE_SCLERA -> floatArrayOf(0.95f, 0.95f, 0.30f) // UDIM 1003/1005
+                REGION_SKIN -> floatArrayOf(0.28f, 0.72f, 0.95f)
+                REGION_EYE_SCLERA -> floatArrayOf(0.95f, 0.95f, 0.30f)
                 REGION_EYE_IRIS -> floatArrayOf(0.20f, 0.90f, 0.45f)
                 REGION_EYE_PUPIL -> floatArrayOf(0.10f, 0.10f, 0.15f)
-                REGION_TEETH -> floatArrayOf(1.00f, 0.95f, 0.85f)      // UDIM 1006
-                REGION_TONGUE -> floatArrayOf(0.96f, 0.25f, 0.48f)     // UDIM 1007
+                REGION_TEETH -> floatArrayOf(1.00f, 0.95f, 0.85f)
+                REGION_GUMS -> floatArrayOf(0.90f, 0.42f, 0.52f)
+                REGION_TONGUE -> floatArrayOf(0.96f, 0.25f, 0.48f)
                 else -> floatArrayOf(0.8f, 0.8f, 0.8f)
             }
         }
@@ -542,19 +329,9 @@ class GnmHeadMeshGenerator {
             REGION_EYE_IRIS -> floatArrayOf(0.25f, 0.48f, 0.72f)
             REGION_EYE_PUPIL -> floatArrayOf(0.06f, 0.06f, 0.08f)
             REGION_TEETH -> floatArrayOf(0.95f, 0.93f, 0.88f)
+            REGION_GUMS -> floatArrayOf(0.82f, 0.45f, 0.48f)
             REGION_TONGUE -> floatArrayOf(0.82f, 0.36f, 0.42f)
             else -> floatArrayOf(0.85f, 0.85f, 0.85f)
         }
-    }
-
-    private fun gauss2(x: Float, y: Float, cx: Float, cy: Float, sx: Float, sy: Float): Float {
-        val dx = (x - cx) / sx
-        val dy = (y - cy) / sy
-        return exp(-0.5f * (dx * dx + dy * dy))
-    }
-
-    private fun smoothStep(edge0: Float, edge1: Float, x: Float): Float {
-        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
-        return t * t * (3f - 2f * t)
     }
 }

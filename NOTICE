@@ -1,0 +1,8 @@
+WaveGNM
+Copyright 2026 WaveGNM Contributors
+
+This product includes parametric 3D human head geometry, blendshape bases,
+and landmark model specifications derived from Google's GNM Ecosystem:
+- google/GNM (https://github.com/google/GNM) — Apache License 2.0
+- google/gnm-v4 (https://huggingface.co/google/gnm-v4) — Apache License 2.0
+- google/glr-v4 (https://huggingface.co/google/glr-v4) — Apache License 2.0

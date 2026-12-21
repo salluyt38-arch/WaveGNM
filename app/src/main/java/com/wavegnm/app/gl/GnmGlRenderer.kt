@@ -88,6 +88,8 @@ class GnmGlRenderer(
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES20.glClearColor(0.043f, 0.063f, 0.125f, 1.0f)
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+        GLES20.glEnable(GLES20.GL_CULL_FACE)
+        GLES20.glCullFace(GLES20.GL_BACK)
         lastRenderedState = null
 
         val vShader = loadShader(GLES20.GL_VERTEX_SHADER, vertexShaderCode)

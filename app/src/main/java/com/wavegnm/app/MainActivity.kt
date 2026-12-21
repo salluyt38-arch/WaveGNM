@@ -5,15 +5,19 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -30,6 +34,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -42,6 +48,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.wavegnm.app.gl.GnmGlRenderer
 import com.wavegnm.app.gl.GnmGlSurfaceView
+import com.wavegnm.app.gnm.LandmarkInferenceResult
 import com.wavegnm.app.gnm.ModelDownloadState
 import com.wavegnm.app.model.RenderMode
 import com.wavegnm.app.model.WaveGnmMode
@@ -53,6 +60,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         setContent {
             WaveGnmTheme {
                 WaveGnmScreen(viewModel)
@@ -83,6 +94,7 @@ fun WaveGnmScreen(vm: WaveGnmViewModel) {
     val headState by vm.headState.collectAsState()
     val modelState by vm.modelState.collectAsState()
     val lastInference by vm.lastInference.collectAsState()
+    val reconstructPreview by vm.reconstructPreview.collectAsState()
     val reconstructStatus by vm.reconstructStatus.collectAsState()
     val isProcessingMedia by vm.isProcessingMedia.collectAsState()
     val audioWave by vm.audioWaveFrame.collectAsState()
@@ -121,7 +133,7 @@ fun WaveGnmScreen(vm: WaveGnmViewModel) {
                             shape = RoundedCornerShape(12.dp)
                         ) {
                             Text(
-                                text = "GNM v4",
+                                text = if (vm.meshGenerator.isRealGnmMesh) "GNM v4 • 17.8K" else "GNM v4",
                                 fontSize = 11.sp,
                                 color = Color(0xFF4CC9F0),
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
@@ -177,7 +189,6 @@ fun WaveGnmScreen(vm: WaveGnmViewModel) {
                 onClearCache = { vm.clearModelCache() }
             )
 
-            // Adaptive Portrait / Landscape+Tablet layout
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                 val isWide = maxWidth >= 600.dp
 
@@ -248,6 +259,8 @@ fun WaveGnmScreen(vm: WaveGnmViewModel) {
                             WaveGnmMode.RECONSTRUCT -> ReconstructPanel(
                                 vm = vm,
                                 headState = headState,
+                                previewBitmap = reconstructPreview,
+                                lastInference = lastInference,
                                 status = reconstructStatus,
                                 isProcessing = isProcessingMedia
                             )
@@ -284,7 +297,7 @@ fun WaveGnmScreen(vm: WaveGnmViewModel) {
             text = {
                 Text(
                     "• 100% On-Device Processing: Camera frames, photos, videos, and microphone audio never leave your device.\n" +
-                    "• Parametric 3D Representation: Uses google/GNM (Apache 2.0 License) statistical head concepts and GLR edge_xxs landmarks.\n" +
+                    "• Real google/GNM v4 Head: Uses the 17,821-vertex GNM Head mesh + ML Kit Face Detection + GLR edge_xxs landmarks (Apache 2.0).\n" +
                     "• No Account / No Tracking: Zero analytics, zero cloud uploads."
                 )
             },
@@ -313,7 +326,7 @@ private fun ModelStatusBanner(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        "GLR 729-pt TFLite (33 MB) not downloaded",
+                        "ML Kit active • Download GLR 729-pt (33 MB)",
                         fontSize = 12.sp,
                         color = Color(0xFFCBD5E1),
                         modifier = Modifier.weight(1f)
@@ -350,7 +363,7 @@ private fun ModelStatusBanner(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            "GLR edge_xxs Ready (729 pts • #${modelState.sha256Short})",
+                            "GLR edge_xxs + ML Kit Ready (#${modelState.sha256Short})",
                             fontSize = 12.sp,
                             color = Color(0xFF4ADE80)
                         )
@@ -387,8 +400,8 @@ private fun openAppSettings(context: Context) {
 
 @Composable
 private fun LiveCameraPanel(
-    lastInference: com.wavegnm.app.gnm.LandmarkInferenceResult?,
-    onFrame: (android.graphics.Bitmap) -> Unit
+    lastInference: LandmarkInferenceResult?,
+    onFrame: (Bitmap) -> Unit
 ) {
     val context = LocalContext.current
     var hasCameraPerm by remember {
@@ -423,9 +436,7 @@ private fun LiveCameraPanel(
                 Text("Camera permission is needed for Live 3D GNM Face Tracking.")
                 Spacer(Modifier.height(10.dp))
                 if (permanentlyDenied) {
-                    Button(onClick = { openAppSettings(context) }) {
-                        Text("Open App Settings")
-                    }
+                    Button(onClick = { openAppSettings(context) }) { Text("Open App Settings") }
                 } else {
                     Button(onClick = { launcher.launch(Manifest.permission.CAMERA) }) {
                         Text("Enable Camera")
@@ -448,13 +459,12 @@ private fun LiveCameraPanel(
                     verticalArrangement = Arrangement.Center
                 ) {
                     Text("Live Telemetry", fontWeight = FontWeight.SemiBold, color = Color(0xFF4CC9F0))
-                    Spacer(Modifier.height(8.dp))
-                    val modeText = if (lastInference?.usingTflite == true) "GLR TFLite (729 pts)" else "Download GLR 33MB"
-                    Text("Engine: $modeText", fontSize = 12.sp)
-                    Text("Yaw: ${String.format("%.1f", lastInference?.pose?.yawDeg ?: 0f)}°", fontSize = 12.sp)
-                    Text("Pitch: ${String.format("%.1f", lastInference?.pose?.pitchDeg ?: 0f)}°", fontSize = 12.sp)
-                    Text("Jaw Open: ${String.format("%.2f", lastInference?.expression?.jawOpen ?: 0f)}", fontSize = 12.sp)
-                    Text("Smile: ${String.format("%.2f", lastInference?.expression?.mouthSmile ?: 0f)}", fontSize = 12.sp)
+                    Spacer(Modifier.height(6.dp))
+                    val modeText = if (lastInference?.usingTflite == true) "GLR (729) + ML Kit" else "ML Kit Face"
+                    Text("Engine: $modeText", fontSize = 11.sp)
+                    Text("Yaw/Pitch/Roll: ${String.format("%.0f", lastInference?.pose?.yawDeg ?: 0f)}° / ${String.format("%.0f", lastInference?.pose?.pitchDeg ?: 0f)}° / ${String.format("%.0f", lastInference?.pose?.rollDeg ?: 0f)}°", fontSize = 11.sp)
+                    Text("Jaw / Smile: ${String.format("%.2f", lastInference?.expression?.jawOpen ?: 0f)} / ${String.format("%.2f", lastInference?.expression?.mouthSmile ?: 0f)}", fontSize = 11.sp)
+                    Text("Blink L/R: ${String.format("%.2f", lastInference?.expression?.eyeBlinkLeft ?: 0f)} / ${String.format("%.2f", lastInference?.expression?.eyeBlinkRight ?: 0f)}", fontSize = 11.sp)
                 }
             }
         }
@@ -465,6 +475,8 @@ private fun LiveCameraPanel(
 private fun ReconstructPanel(
     vm: WaveGnmViewModel,
     headState: com.wavegnm.app.model.GnmHeadState,
+    previewBitmap: Bitmap?,
+    lastInference: LandmarkInferenceResult?,
     status: String,
     isProcessing: Boolean
 ) {
@@ -512,8 +524,44 @@ private fun ReconstructPanel(
                 Spacer(Modifier.height(6.dp))
             }
             Text(status, fontSize = 12.sp, color = Color(0xFF94A3B8))
-            Spacer(Modifier.height(8.dp))
 
+            if (previewBitmap != null) {
+                Spacer(Modifier.height(8.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF0B1020))
+                ) {
+                    Image(
+                        bitmap = previewBitmap.asImageBitmap(),
+                        contentDescription = "Picked Media Preview",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (lastInference != null && lastInference.numLandmarks > 0) {
+                        val bmpAspect = previewBitmap.width.toFloat() / previewBitmap.height.coerceAtLeast(1)
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val viewAspect = size.width / size.height.coerceAtLeast(1f)
+                            val drawW = if (viewAspect > bmpAspect) size.height * bmpAspect else size.width
+                            val drawH = if (viewAspect > bmpAspect) size.height else size.width / bmpAspect.coerceAtLeast(0.1f)
+                            val ox = (size.width - drawW) * 0.5f
+                            val oy = (size.height - drawH) * 0.5f
+                            val pts = lastInference.landmarksNormalized
+                            for (i in 0 until lastInference.numLandmarks) {
+                                drawCircle(
+                                    color = Color(0xFF4CC9F0),
+                                    radius = 2f,
+                                    center = Offset(ox + pts[i * 2] * drawW, oy + pts[i * 2 + 1] * drawH)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
             ParamSlider("Identity: Face Width", headState.identity.faceWidth, -1f..1f) { v ->
                 vm.updateIdentity { it.copy(faceWidth = v) }
             }
@@ -638,9 +686,7 @@ private fun AudioWavePanel(
                     Button(
                         onClick = { openAppSettings(context) },
                         modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Mic Settings")
-                    }
+                    ) { Text("Mic Settings") }
                 } else {
                     Button(
                         onClick = {

@@ -30,10 +30,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.max
 
 class WaveGnmViewModel(application: Application) : AndroidViewModel(application) {
 
-    val meshGenerator = GnmHeadMeshGenerator()
+    val meshGenerator = GnmHeadMeshGenerator(application)
     private val modelManager = GnmModelManager(application)
     private val landmarkEngine = GnmLandmarkEngine()
     private val audioWaveDriver = AudioWaveDriver()
@@ -49,6 +50,9 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
 
     private val _lastInference = MutableStateFlow<LandmarkInferenceResult?>(null)
     val lastInference: StateFlow<LandmarkInferenceResult?> = _lastInference.asStateFlow()
+
+    private val _reconstructPreview = MutableStateFlow<Bitmap?>(null)
+    val reconstructPreview: StateFlow<Bitmap?> = _reconstructPreview.asStateFlow()
 
     private val _reconstructStatus = MutableStateFlow("Pick a photo or video to reconstruct a 3D GNM Head.")
     val reconstructStatus: StateFlow<String> = _reconstructStatus.asStateFlow()
@@ -96,9 +100,7 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun resetHeadState() {
-        _headState.update {
-            GnmHeadState(renderMode = it.renderMode)
-        }
+        _headState.update { GnmHeadState(renderMode = it.renderMode) }
     }
 
     fun downloadAndLoadModel() {
@@ -129,35 +131,51 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
             current.copy(
                 expression = current.expression.copy(
                     jawOpen = current.expression.jawOpen * (1 - a) + result.expression.jawOpen * a,
-                    mouthSmile = current.expression.mouthSmile * (1 - a) + result.expression.mouthSmile * a
+                    mouthSmile = current.expression.mouthSmile * (1 - a) + result.expression.mouthSmile * a,
+                    browRaise = current.expression.browRaise * (1 - a) + result.expression.browRaise * a,
+                    eyeBlinkLeft = current.expression.eyeBlinkLeft * (1 - a) + result.expression.eyeBlinkLeft * a,
+                    eyeBlinkRight = current.expression.eyeBlinkRight * (1 - a) + result.expression.eyeBlinkRight * a
                 ),
                 pose = GnmPoseParams(
                     yawDeg = current.pose.yawDeg * (1 - a) + result.pose.yawDeg * a,
-                    pitchDeg = current.pose.pitchDeg * (1 - a) + result.pose.pitchDeg * a
+                    pitchDeg = current.pose.pitchDeg * (1 - a) + result.pose.pitchDeg * a,
+                    rollDeg = current.pose.rollDeg * (1 - a) + result.pose.rollDeg * a
                 )
             )
         }
     }
 
+    private fun decodeDownsampledBitmap(uri: Uri, maxDim: Int = 1080): Bitmap {
+        val ctx = getApplication<Application>()
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        ctx.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, boundsOpts)
+        }
+        var sampleSize = 1
+        val largest = max(boundsOpts.outWidth, boundsOpts.outHeight)
+        while (largest / sampleSize > maxDim) {
+            sampleSize *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return ctx.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, decodeOpts)
+        } ?: throw IllegalStateException("Could not decode image")
+    }
+
     fun reconstructFromPhoto(uri: Uri) {
         viewModelScope.launch {
             _isProcessingMedia.value = true
-            _reconstructStatus.value = "Running GNM reconstruction on photo..."
+            _reconstructStatus.value = "Running ML Kit + GNM reconstruction on photo..."
             try {
-                val result = withContext(Dispatchers.IO) {
-                    val ctx = getApplication<Application>()
-                    val opts = BitmapFactory.Options().apply {
-                        inPreferredConfig = Bitmap.Config.ARGB_8888
-                    }
-                    val bmp = ctx.contentResolver.openInputStream(uri)?.use {
-                        BitmapFactory.decodeStream(it, null, opts)
-                    } ?: throw IllegalStateException("Could not decode image")
-                    try {
-                        landmarkEngine.infer(bmp)
-                    } finally {
-                        bmp.recycle()
-                    }
+                val (bmp, result) = withContext(Dispatchers.IO) {
+                    val decoded = decodeDownsampledBitmap(uri, maxDim = 1080)
+                    val res = landmarkEngine.infer(decoded)
+                    decoded to res
                 }
+                _reconstructPreview.value = bmp
                 _lastInference.value = result
                 _headState.update {
                     it.copy(
@@ -166,10 +184,10 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                         pose = result.pose
                     )
                 }
-                _reconstructStatus.value = if (result.usingTflite) {
-                    "Fitted 3D GNM Head using ${result.numLandmarks} GLR landmarks."
-                } else {
-                    "Preview complete. Download GLR 33MB for 729-point accuracy."
+                _reconstructStatus.value = when {
+                    result.usingTflite -> "Fitted 3D GNM Head using ${result.numLandmarks} GLR + ML Kit landmarks."
+                    result.faceDetected -> "Fitted with ML Kit (${result.numLandmarks} pts). Download GLR 33MB for 729 pts."
+                    else -> "No face detected in photo. Try a clearer front portrait."
                 }
             } catch (e: Exception) {
                 _reconstructStatus.value = "Photo error: ${e.localizedMessage}"
@@ -182,9 +200,9 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
     fun reconstructFromVideo(uri: Uri) {
         viewModelScope.launch {
             _isProcessingMedia.value = true
-            _reconstructStatus.value = "Sampling video frames for shared GNM identity..."
+            _reconstructStatus.value = "Sampling video frames for shared GNM identity + peak expression..."
             try {
-                val avgResult = withContext(Dispatchers.IO) {
+                val (previewBmp, finalRes) = withContext(Dispatchers.IO) {
                     val ctx = getApplication<Application>()
                     val retriever = MediaMetadataRetriever()
                     try {
@@ -196,9 +214,9 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                         val sampleCount = 6
                         var decodedCount = 0
                         var sumWidth = 0f
-                        var sumJaw = 0f
-                        var sumSmile = 0f
-                        var lastRes: LandmarkInferenceResult? = null
+                        var peakRes: LandmarkInferenceResult? = null
+                        var peakScore = -1f
+                        var peakFrame: Bitmap? = null
 
                         for (i in 0 until sampleCount) {
                             val timeUs = (durationMs * 1000L * i) / sampleCount
@@ -207,43 +225,43 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC
                             )
                             if (frame != null) {
-                                try {
-                                    val res = landmarkEngine.infer(frame)
-                                    sumWidth += res.identity.faceWidth
-                                    sumJaw += res.expression.jawOpen
-                                    sumSmile += res.expression.mouthSmile
-                                    lastRes = res
-                                    decodedCount++
-                                } finally {
-                                    frame.recycle()
+                                val res = landmarkEngine.infer(frame)
+                                sumWidth += res.identity.faceWidth
+                                decodedCount++
+                                val exprScore = res.expression.jawOpen + res.expression.mouthSmile +
+                                    (if (res.faceDetected) 0.5f else 0f)
+                                if (exprScore > peakScore || peakRes == null) {
+                                    peakScore = exprScore
+                                    peakRes = res
+                                    peakFrame?.recycle()
+                                    peakFrame = frame.copy(Bitmap.Config.ARGB_8888, false)
                                 }
+                                frame.recycle()
                             }
                         }
-                        val base = lastRes ?: throw IllegalStateException("No frames decoded from video")
+                        val base = peakRes ?: throw IllegalStateException("No frames decoded from video")
                         val denom = decodedCount.coerceAtLeast(1).toFloat()
-                        base.copy(
-                            identity = base.identity.copy(faceWidth = sumWidth / denom),
-                            expression = base.expression.copy(
-                                jawOpen = sumJaw / denom,
-                                mouthSmile = sumSmile / denom
-                            )
+                        val merged = base.copy(
+                            identity = base.identity.copy(faceWidth = sumWidth / denom)
                         )
+                        peakFrame to merged
                     } finally {
                         retriever.release()
                     }
                 }
-                _lastInference.value = avgResult
+                if (previewBmp != null) _reconstructPreview.value = previewBmp
+                _lastInference.value = finalRes
                 _headState.update {
                     it.copy(
-                        identity = avgResult.identity,
-                        expression = avgResult.expression,
-                        pose = avgResult.pose
+                        identity = finalRes.identity,
+                        expression = finalRes.expression,
+                        pose = finalRes.pose
                     )
                 }
-                _reconstructStatus.value = if (avgResult.usingTflite) {
-                    "Multi-frame video fit complete (${avgResult.numLandmarks} GLR landmarks)."
+                _reconstructStatus.value = if (finalRes.usingTflite) {
+                    "Video fit complete: shared identity + peak expression (${finalRes.numLandmarks} GLR pts)."
                 } else {
-                    "Video preview complete. Download GLR 33MB for full 729-point fitting."
+                    "Video fit complete with ML Kit. Download GLR 33MB for 729-pt fitting."
                 }
             } catch (e: Exception) {
                 _reconstructStatus.value = "Video error: ${e.localizedMessage}"
@@ -260,7 +278,6 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                 try {
                     val ctx = getApplication<Application>()
                     val exportsDir = File(ctx.cacheDir, "exports").apply { mkdirs() }
-                    // Keep at most 5 recent exports to avoid cache bloat
                     exportsDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(4)?.forEach {
                         it.delete()
                     }

@@ -12,11 +12,23 @@ android {
         applicationId = "com.wavegnm.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksFile = file("release.keystore")
+            if (ksFile.exists()) {
+                storeFile = ksFile
+                storePassword = System.getenv("WAVEGNM_STORE_PASS") ?: "wavegnm123"
+                keyAlias = "wavegnm"
+                keyPassword = System.getenv("WAVEGNM_KEY_PASS") ?: "wavegnm123"
+            }
         }
     }
 
@@ -24,6 +36,10 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            val ksFile = file("release.keystore")
+            if (ksFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -79,9 +95,12 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
     implementation("androidx.camera:camera-view:$cameraxVersion")
 
-    // Google LiteRT (TFLite) for GNM GLR (edge_xxs) & OpenXR Mapper
+    // Google LiteRT (TFLite) for GNM GLR (edge_xxs)
     implementation("com.google.ai.edge.litert:litert:1.2.0")
     implementation("com.google.ai.edge.litert:litert-support:1.2.0")
+
+    // Google ML Kit Face Detection (Play Services thin client: ~100 KB, zero APK bloat)
+    implementation("com.google.android.gms:play-services-mlkit-face-detection:17.1.0")
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")

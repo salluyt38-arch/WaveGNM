@@ -1,6 +1,7 @@
 package com.wavegnm.app.gnm
 
 import android.content.Context
+import android.os.StatFs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,9 +22,8 @@ sealed class ModelDownloadState {
 }
 
 /**
- * Manages downloading, validating (TFL3 FlatBuffer header + SHA-256), and caching
- * official google/GNM TFLite artifacts (GLR v4 edge_xxs, ~33 MB) on-demand
- * so the Play Store AAB stays lightweight (<10 MB).
+ * Manages downloading, validating (TFL3 FlatBuffer header + SHA-256), disk-space checking,
+ * and HTTP Range resume for official google/GNM GLR v4 edge_xxs (~33 MB).
  */
 class GnmModelManager(context: Context) {
 
@@ -34,6 +34,15 @@ class GnmModelManager(context: Context) {
             "https://huggingface.co/google/glr-v4/resolve/main/v4_0/tflite/glr_head_small/metadata.json"
         private const val MODEL_FILENAME = "glr_v4_edge_xxs.tflite"
         private const val METADATA_FILENAME = "glr_v4_edge_xxs_metadata.json"
+        private const val MIN_REQUIRED_BYTES = 60L * 1024L * 1024L // 60 MB safety margin
+
+        fun isValidTfliteHeader(header: ByteArray): Boolean {
+            if (header.size < 8) return false
+            return header[4] == 'T'.code.toByte() &&
+                header[5] == 'F'.code.toByte() &&
+                header[6] == 'L'.code.toByte() &&
+                header[7] == '3'.code.toByte()
+        }
     }
 
     private val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
@@ -58,6 +67,7 @@ class GnmModelManager(context: Context) {
     suspend fun clearCache() = withContext(Dispatchers.IO) {
         if (modelFile.exists()) modelFile.delete()
         if (metadataFile.exists()) metadataFile.delete()
+        File(modelsDir, "$MODEL_FILENAME.tmp").delete()
         _state.value = ModelDownloadState.NotDownloaded
     }
 
@@ -67,10 +77,16 @@ class GnmModelManager(context: Context) {
             return@withContext
         }
         try {
+            val stat = StatFs(modelsDir.absolutePath)
+            if (stat.availableBytes < MIN_REQUIRED_BYTES) {
+                _state.value = ModelDownloadState.Error("Need at least 60 MB free storage.")
+                return@withContext
+            }
+
             _state.value = ModelDownloadState.Downloading(0f, 0f)
-            downloadFile(METADATA_URL, metadataFile, reportProgress = false)
+            downloadFile(METADATA_URL, metadataFile, reportProgress = false, allowResume = false)
             val tempFile = File(modelsDir, "$MODEL_FILENAME.tmp")
-            downloadFile(MODEL_URL, tempFile, reportProgress = true)
+            downloadFile(MODEL_URL, tempFile, reportProgress = true, allowResume = true)
             if (isValidTfliteFile(tempFile)) {
                 if (modelFile.exists()) modelFile.delete()
                 tempFile.renameTo(modelFile)
@@ -90,11 +106,7 @@ class GnmModelManager(context: Context) {
             FileInputStream(file).use { fis ->
                 val header = ByteArray(8)
                 if (fis.read(header) < 8) return false
-                // FlatBuffer TFLite identifier "TFL3" at bytes 4..7
-                header[4] == 'T'.code.toByte() &&
-                    header[5] == 'F'.code.toByte() &&
-                    header[6] == 'L'.code.toByte() &&
-                    header[7] == '3'.code.toByte()
+                isValidTfliteHeader(header)
             }
         } catch (_: Exception) {
             false
@@ -118,21 +130,39 @@ class GnmModelManager(context: Context) {
         }
     }
 
-    private fun downloadFile(urlStr: String, dest: File, reportProgress: Boolean) {
+    private fun downloadFile(
+        urlStr: String,
+        dest: File,
+        reportProgress: Boolean,
+        allowResume: Boolean
+    ) {
+        val existingBytes = if (allowResume && dest.exists()) dest.length() else 0L
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = true
             connectTimeout = 15_000
             readTimeout = 30_000
+            if (existingBytes > 0L) {
+                setRequestProperty("Range", "bytes=$existingBytes-")
+            }
         }
         conn.connect()
-        if (conn.responseCode !in 200..299) {
-            throw IllegalStateException("HTTP ${conn.responseCode} fetching $urlStr")
+        val code = conn.responseCode
+        val isResuming = code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L
+        if (code !in 200..299 && code != HttpURLConnection.HTTP_PARTIAL) {
+            if (code == 416 && dest.exists()) {
+                conn.disconnect()
+                return
+            }
+            throw IllegalStateException("HTTP $code fetching $urlStr")
         }
-        val total = conn.contentLengthLong.coerceAtLeast(33_000_000L)
+
+        val contentLen = conn.contentLengthLong.coerceAtLeast(1L)
+        val total = if (isResuming) existingBytes + contentLen else contentLen.coerceAtLeast(33_000_000L)
+
         conn.inputStream.use { input ->
-            FileOutputStream(dest).use { output ->
+            FileOutputStream(dest, isResuming).use { output ->
                 val buf = ByteArray(16 * 1024)
-                var readTotal = 0L
+                var readTotal = if (isResuming) existingBytes else 0L
                 while (true) {
                     val n = input.read(buf)
                     if (n <= 0) break
