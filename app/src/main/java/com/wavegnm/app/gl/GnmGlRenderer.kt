@@ -239,8 +239,8 @@ class GnmGlSurfaceView(
 
     init {
         setEGLContextClientVersion(2)
-        // Use standard opaque RGB888/RGB565 + 16-bit depth (no alphaSize=8 requirement that fails on some GPUs)
-        setEGLConfigChooser(false)
+        // Standard 16-bit depth, no strict alpha requirement for universal GPU compatibility
+        setEGLConfigChooser(true)
         setRenderer(renderer)
         renderMode = RENDERMODE_CONTINUOUSLY
     }

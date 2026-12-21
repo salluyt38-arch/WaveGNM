@@ -300,7 +300,7 @@ fun WaveGnmScreen(vm: WaveGnmViewModel) {
             text = {
                 Text(
                     "• 100% On-Device Processing: Camera frames, photos, videos, and microphone audio never leave your device.\n" +
-                    "• Real google/GNM v4 Head: Uses the 17,821-vertex GNM Head mesh + ML Kit Face Detection + GLR edge_xxs landmarks (Apache 2.0).\n" +
+                    "• Real google/GNM v4 Head: Uses the 17,821-vertex GNM Head mesh + Android FaceDetector + GLR edge_xxs landmarks (Apache 2.0).\n" +
                     "• No Account / No Tracking: Zero analytics, zero cloud uploads."
                 )
             },
@@ -329,7 +329,7 @@ private fun ModelStatusBanner(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        "ML Kit active • Download GLR 729-pt (33 MB)",
+                        "OS FaceDetector active • Download GLR 729-pt (33 MB)",
                         fontSize = 12.sp,
                         color = Color(0xFFCBD5E1),
                         modifier = Modifier.weight(1f)
@@ -366,7 +366,7 @@ private fun ModelStatusBanner(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            "GLR edge_xxs + ML Kit Ready (#${modelState.sha256Short})",
+                            "GLR edge_xxs Ready (729 pts • #${modelState.sha256Short})",
                             fontSize = 12.sp,
                             color = Color(0xFF4ADE80)
                         )
@@ -463,7 +463,7 @@ private fun LiveCameraPanel(
                 ) {
                     Text("Live Telemetry", fontWeight = FontWeight.SemiBold, color = Color(0xFF4CC9F0))
                     Spacer(Modifier.height(6.dp))
-                    val modeText = if (lastInference?.usingTflite == true) "GLR (729) + ML Kit" else "ML Kit Face"
+                    val modeText = if (lastInference?.usingTflite == true) "GLR (729 pts)" else "OS FaceDetector"
                     Text("Engine: $modeText", fontSize = 11.sp)
                     Text("Yaw/Pitch/Roll: ${String.format("%.0f", lastInference?.pose?.yawDeg ?: 0f)}° / ${String.format("%.0f", lastInference?.pose?.pitchDeg ?: 0f)}° / ${String.format("%.0f", lastInference?.pose?.rollDeg ?: 0f)}°", fontSize = 11.sp)
                     Text("Jaw / Smile: ${String.format("%.2f", lastInference?.expression?.jawOpen ?: 0f)} / ${String.format("%.2f", lastInference?.expression?.mouthSmile ?: 0f)}", fontSize = 11.sp)

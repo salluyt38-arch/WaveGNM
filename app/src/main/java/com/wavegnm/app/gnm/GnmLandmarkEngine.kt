@@ -1,13 +1,10 @@
 package com.wavegnm.app.gnm
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.PointF
 import android.graphics.Rect
-import com.google.android.gms.tasks.Tasks
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.face.Face
-import com.google.mlkit.vision.face.FaceDetection
-import com.google.mlkit.vision.face.FaceDetectorOptions
-import com.google.mlkit.vision.face.FaceLandmark
+import android.media.FaceDetector
 import com.wavegnm.app.model.GnmExpressionParams
 import com.wavegnm.app.model.GnmIdentityParams
 import com.wavegnm.app.model.GnmPoseParams
@@ -17,9 +14,7 @@ import org.tensorflow.lite.Interpreter
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.TimeUnit
 import kotlin.math.abs
-import kotlin.math.max
 import kotlin.math.min
 
 data class LandmarkInferenceResult(
@@ -33,35 +28,14 @@ data class LandmarkInferenceResult(
 )
 
 /**
- * Combines Google ML Kit Face Detection (exact Face ROI + yaw/pitch/roll + eye blink + smile)
- * with google/GNM GLR edge_xxs TFLite (448x448 -> 729 dense facial + intraoral landmarks).
+ * On-device face landmark engine combining Android's built-in FaceDetector (zero external Play Services
+ * or ContentProvider dependencies) with google/GNM GLR edge_xxs TFLite (448x448 -> 729 dense landmarks).
  */
 class GnmLandmarkEngine {
 
     companion object {
         const val INPUT_SIZE = 448
-    }
-
-    @Volatile
-    private var faceDetector: com.google.mlkit.vision.face.FaceDetector? = null
-    private var detectorInitAttempted = false
-
-    private fun getOrCreateFaceDetector(): com.google.mlkit.vision.face.FaceDetector? {
-        if (faceDetector != null) return faceDetector
-        if (detectorInitAttempted) return null
-        detectorInitAttempted = true
-        return try {
-            FaceDetection.getClient(
-                FaceDetectorOptions.Builder()
-                    .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-                    .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
-                    .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
-                    .setMinFaceSize(0.15f)
-                    .build()
-            ).also { faceDetector = it }
-        } catch (_: Throwable) {
-            null
-        }
+        private const val DETECT_MAX_DIM = 240
     }
 
     private val interpreterLock = Any()
@@ -91,7 +65,7 @@ class GnmLandmarkEngine {
                 resolveOutputTensorIndices(interp)
                 interpreter = interp
                 true
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 interpreter = null
                 false
             }
@@ -110,7 +84,7 @@ class GnmLandmarkEngine {
             Regex("\"variances_key\"\\s*:\\s*\"([^\"]+)\"").find(rawStr)?.let {
                 variancesKeyHint = it.groupValues[1]
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
@@ -144,13 +118,12 @@ class GnmLandmarkEngine {
         val softBitmap = ensureSoftwareBitmap(rawBitmap)
         val shouldRecycleSoft = softBitmap !== rawBitmap
         try {
-            val mlFace = detectPrimaryFace(softBitmap)
-            val roi = computeFaceRoi(softBitmap, mlFace)
+            val (roi, detectedFace) = detectFaceRoi(softBitmap)
 
             synchronized(interpreterLock) {
                 val interp = interpreter
                 if (interp == null) {
-                    return mlKitOnlyResult(softBitmap, mlFace)
+                    return fallbackFaceResult(softBitmap, roi, detectedFace)
                 }
 
                 val cropped = Bitmap.createBitmap(
@@ -199,9 +172,7 @@ class GnmLandmarkEngine {
                     fullImageNormalized[i * 2 + 1] = (roiTopN + ry * roiHN).coerceIn(0f, 1f)
                 }
 
-                val (pose, exp, id) = combineGnmAndMlKit(
-                    fullImageNormalized, rawVars, numPts, mlFace
-                )
+                val (pose, exp, id) = landmarksToGnmParams(fullImageNormalized, rawVars, numPts)
                 return LandmarkInferenceResult(
                     landmarksNormalized = fullImageNormalized,
                     numLandmarks = numPts,
@@ -209,47 +180,72 @@ class GnmLandmarkEngine {
                     pose = pose,
                     identity = id,
                     usingTflite = true,
-                    faceDetected = mlFace != null
+                    faceDetected = detectedFace
                 )
             }
+        } catch (_: Throwable) {
+            return LandmarkInferenceResult(
+                landmarksNormalized = FloatArray(0),
+                numLandmarks = 0,
+                expression = GnmExpressionParams(),
+                pose = GnmPoseParams(),
+                identity = GnmIdentityParams(),
+                usingTflite = false,
+                faceDetected = false
+            )
         } finally {
             if (shouldRecycleSoft) softBitmap.recycle()
         }
     }
 
-    private fun detectPrimaryFace(bitmap: Bitmap): Face? {
-        val detector = getOrCreateFaceDetector() ?: return null
-        return try {
-            val image = InputImage.fromBitmap(bitmap, 0)
-            val faces = Tasks.await(detector.process(image), 250, TimeUnit.MILLISECONDS)
-            faces.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun computeFaceRoi(bitmap: Bitmap, face: Face?): Rect {
+    /**
+     * Uses Android's built-in android.media.FaceDetector (API 1+) on a downsampled RGB_565 bitmap
+     * to find the face midpoint & inter-ocular distance, returning a framed square ROI.
+     */
+    private fun detectFaceRoi(bitmap: Bitmap): Pair<Rect, Boolean> {
         val w = bitmap.width
         val h = bitmap.height
-        if (face == null) {
-            val side = min(w, h)
-            val left = (w - side) / 2
-            val top = (h - side) / 2
-            return Rect(left, top, left + side, top + side)
+        val scale = (DETECT_MAX_DIM.toFloat() / maxOf(w, h).coerceAtLeast(1)).coerceAtMost(1f)
+        // FaceDetector requires even width
+        val dw = ((w * scale).toInt() and 0xFFFE).coerceAtLeast(16)
+        val dh = (h * scale).toInt().coerceAtLeast(16)
+
+        val rgb565 = Bitmap.createBitmap(dw, dh, Bitmap.Config.RGB_565)
+        try {
+            val canvas = Canvas(rgb565)
+            canvas.drawBitmap(bitmap, null, Rect(0, 0, dw, dh), null)
+            val detector = FaceDetector(dw, dh, 1)
+            val faces = arrayOfNulls<FaceDetector.Face>(1)
+            val found = detector.findFaces(rgb565, faces)
+            val face = if (found > 0) faces[0] else null
+            if (face != null) {
+                val mid = PointF()
+                face.getMidPoint(mid)
+                val eyeDist = face.eyesDistance() / scale
+                val cx = mid.x / scale
+                val cy = mid.y / scale
+                val side = (eyeDist * 3.4f).coerceIn(min(w, h) * 0.28f, min(w, h).toFloat()).toInt()
+                val left = (cx - side / 2f).toInt().coerceIn(0, (w - side).coerceAtLeast(0))
+                val top = (cy - side * 0.42f).toInt().coerceIn(0, (h - side).coerceAtLeast(0))
+                return Rect(left, top, (left + side).coerceAtMost(w), (top + side).coerceAtMost(h)) to true
+            }
+        } catch (_: Throwable) {
+        } finally {
+            rgb565.recycle()
         }
-        val box = face.boundingBox
-        val cx = box.exactCenterX()
-        val cy = box.exactCenterY()
-        val side = (max(box.width(), box.height()) * 1.40f)
-            .coerceIn(min(w, h) * 0.25f, min(w, h).toFloat())
-            .toInt()
-        val left = (cx - side / 2f).toInt().coerceIn(0, (w - side).coerceAtLeast(0))
-        val top = (cy - side / 2f).toInt().coerceIn(0, (h - side).coerceAtLeast(0))
-        return Rect(left, top, (left + side).coerceAtMost(w), (top + side).coerceAtMost(h))
+
+        val side = min(w, h)
+        val left = (w - side) / 2
+        val top = (h - side) / 2
+        return Rect(left, top, left + side, top + side) to false
     }
 
-    private fun mlKitOnlyResult(bitmap: Bitmap, face: Face?): LandmarkInferenceResult {
-        if (face == null) {
+    private fun fallbackFaceResult(
+        bitmap: Bitmap,
+        roi: Rect,
+        detected: Boolean
+    ): LandmarkInferenceResult {
+        if (!detected) {
             return LandmarkInferenceResult(
                 landmarksNormalized = FloatArray(0),
                 numLandmarks = 0,
@@ -260,53 +256,25 @@ class GnmLandmarkEngine {
                 faceDetected = false
             )
         }
-        val blinkL = (1f - (face.leftEyeOpenProbability ?: 1f)).coerceIn(0f, 1f)
-        val blinkR = (1f - (face.rightEyeOpenProbability ?: 1f)).coerceIn(0f, 1f)
-        val smile = (face.smilingProbability ?: 0f).coerceIn(0f, 1f)
-        val box = face.boundingBox
-        val aspect = ((box.width().toFloat() / box.height().coerceAtLeast(1)) - 0.85f) * 2.0f
-
-        // Extract ML Kit sparse landmarks if available for overlay
-        val ptsList = ArrayList<Float>()
         val w = bitmap.width.toFloat().coerceAtLeast(1f)
         val h = bitmap.height.toFloat().coerceAtLeast(1f)
-        face.allLandmarks.forEach { lm ->
-            ptsList.add((lm.position.x / w).coerceIn(0f, 1f))
-            ptsList.add((lm.position.y / h).coerceIn(0f, 1f))
-        }
-
-        // Estimate mouth openness from mouth bottom vs nose base
-        val mouthBot = face.getLandmark(FaceLandmark.MOUTH_BOTTOM)?.position
-        val noseBase = face.getLandmark(FaceLandmark.NOSE_BASE)?.position
-        val jawOpen = if (mouthBot != null && noseBase != null) {
-            (((mouthBot.y - noseBase.y) / box.height().coerceAtLeast(1)) - 0.22f) * 4.5f
-        } else 0f
-
+        val cx = (roi.exactCenterX() / w - 0.5f) * 45f
+        val cy = (roi.exactCenterY() / h - 0.5f) * 35f
         return LandmarkInferenceResult(
-            landmarksNormalized = ptsList.toFloatArray(),
-            numLandmarks = ptsList.size / 2,
-            expression = GnmExpressionParams(
-                jawOpen = jawOpen.coerceIn(0f, 1f),
-                mouthSmile = smile,
-                eyeBlinkLeft = blinkL,
-                eyeBlinkRight = blinkR
-            ),
-            pose = GnmPoseParams(
-                yawDeg = face.headEulerAngleY.coerceIn(-40f, 40f),
-                pitchDeg = face.headEulerAngleX.coerceIn(-30f, 30f),
-                rollDeg = face.headEulerAngleZ.coerceIn(-30f, 30f)
-            ),
-            identity = GnmIdentityParams(faceWidth = aspect.coerceIn(-0.8f, 0.8f)),
+            landmarksNormalized = FloatArray(0),
+            numLandmarks = 0,
+            expression = GnmExpressionParams(),
+            pose = GnmPoseParams(yawDeg = cx.coerceIn(-30f, 30f), pitchDeg = cy.coerceIn(-25f, 25f)),
+            identity = GnmIdentityParams(),
             usingTflite = false,
             faceDetected = true
         )
     }
 
-    private fun combineGnmAndMlKit(
+    private fun landmarksToGnmParams(
         pts: FloatArray,
         variances: FloatArray?,
-        n: Int,
-        face: Face?
+        n: Int
     ): Triple<GnmPoseParams, GnmExpressionParams, GnmIdentityParams> {
         var minX = 1f; var maxX = 0f; var minY = 1f; var maxY = 0f
         var sumX = 0f; var sumY = 0f; var sumW = 0f
@@ -330,7 +298,6 @@ class GnmLandmarkEngine {
         val cx = sumX / sumW.coerceAtLeast(1e-4f)
         val cy = sumY / sumW.coerceAtLeast(1e-4f)
 
-        // Mouth & Brow ratios from dense 729-point GNM cloud
         var mouthMinY = 1f; var mouthMaxY = 0f; var mouthMinX = 1f; var mouthMaxX = 0f
         var mouthCount = 0
         var browMinY = 1f; var browCount = 0
@@ -351,34 +318,20 @@ class GnmLandmarkEngine {
         val jawOpen = if (mouthCount > 4) {
             (((mouthMaxY - mouthMinY) / h - 0.08f) * 5.5f).coerceIn(0f, 1f)
         } else 0f
-        val glrSmile = if (mouthCount > 4) {
+        val mouthSmile = if (mouthCount > 4) {
             (((mouthMaxX - mouthMinX) / w - 0.26f) * 4.0f).coerceIn(0f, 1f)
         } else 0f
         val browRaise = if (browCount > 4) {
             ((0.30f - (browMinY - minY) / h) * 8.0f).coerceIn(-0.5f, 1.0f)
         } else 0f
 
-        val yaw = face?.headEulerAngleY?.coerceIn(-40f, 40f)
-            ?: ((cx - boxCx) / w * 85f).coerceIn(-35f, 35f)
-        val pitch = face?.headEulerAngleX?.coerceIn(-30f, 30f)
-            ?: ((cy - boxCy) / h * 70f).coerceIn(-25f, 25f)
-        val roll = face?.headEulerAngleZ?.coerceIn(-30f, 30f) ?: 0f
-
-        val blinkL = face?.leftEyeOpenProbability?.let { (1f - it).coerceIn(0f, 1f) } ?: 0f
-        val blinkR = face?.rightEyeOpenProbability?.let { (1f - it).coerceIn(0f, 1f) } ?: 0f
-        val mlSmile = face?.smilingProbability?.coerceIn(0f, 1f) ?: glrSmile
-        val smile = (glrSmile * 0.5f + mlSmile * 0.5f).coerceIn(0f, 1f)
-
+        val yaw = ((cx - boxCx) / w * 85f).coerceIn(-35f, 35f)
+        val pitch = ((cy - boxCy) / h * 70f).coerceIn(-25f, 25f)
         val aspectRatio = ((w / h) - 0.78f) * 2.5f
+
         return Triple(
-            GnmPoseParams(yawDeg = yaw, pitchDeg = pitch, rollDeg = roll),
-            GnmExpressionParams(
-                jawOpen = jawOpen,
-                mouthSmile = smile,
-                browRaise = browRaise,
-                eyeBlinkLeft = blinkL,
-                eyeBlinkRight = blinkR
-            ),
+            GnmPoseParams(yawDeg = yaw, pitchDeg = pitch),
+            GnmExpressionParams(jawOpen = jawOpen, mouthSmile = mouthSmile, browRaise = browRaise),
             GnmIdentityParams(faceWidth = aspectRatio.coerceIn(-0.8f, 0.8f))
         )
     }
@@ -431,11 +384,6 @@ class GnmLandmarkEngine {
 
     fun close() {
         synchronized(interpreterLock) { closeLocked() }
-        try {
-            faceDetector?.close()
-        } catch (_: Throwable) {
-        }
-        faceDetector = null
     }
 
     private fun closeLocked() {

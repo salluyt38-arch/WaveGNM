@@ -12,8 +12,8 @@ android {
         applicationId = "com.wavegnm.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.2.3"
+        versionCode = 7
+        versionName = "1.2.4"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
@@ -95,10 +95,6 @@ dependencies {
 
     // Google LiteRT (TFLite) for GNM GLR (edge_xxs)
     implementation("com.google.ai.edge.litert:litert:1.2.0")
-    implementation("com.google.ai.edge.litert:litert-support:1.2.0")
-
-    // Google ML Kit Face Detection (Play Services thin client: ~100 KB, zero APK bloat)
-    implementation("com.google.android.gms:play-services-mlkit-face-detection:17.1.0")
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")

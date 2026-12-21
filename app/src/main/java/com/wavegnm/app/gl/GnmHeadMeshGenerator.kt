@@ -60,7 +60,7 @@ class GnmHeadMeshGenerator {
     fun loadFromAssets(context: Context): Boolean {
         return try {
             context.assets.open("gnm_head_mobile.bin").use { loadFromStream(it) }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             false
         }
     }
