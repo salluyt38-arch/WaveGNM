@@ -1,0 +1,198 @@
+package com.wavegnm.app.gl
+
+import android.content.Context
+import android.opengl.GLES20
+import android.opengl.GLSurfaceView
+import android.opengl.Matrix
+import android.view.MotionEvent
+import com.wavegnm.app.model.GnmHeadState
+import com.wavegnm.app.model.RenderMode
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.nio.ShortBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+
+class GnmGlRenderer(
+    private val meshGenerator: GnmHeadMeshGenerator
+) : GLSurfaceView.Renderer {
+
+    @Volatile
+    var targetState: GnmHeadState = GnmHeadState()
+
+    @Volatile
+    var orbitYaw: Float = 0f
+
+    @Volatile
+    var orbitPitch: Float = 5f
+
+    @Volatile
+    var cameraDistance: Float = 2.65f
+
+    private var program = 0
+    private val projMatrix = FloatArray(16)
+    private val viewMatrix = FloatArray(16)
+    private val modelMatrix = FloatArray(16)
+    private val mvpMatrix = FloatArray(16)
+
+    private var posBuffer: FloatBuffer? = null
+    private var normBuffer: FloatBuffer? = null
+    private var colBuffer: FloatBuffer? = null
+    private var idxBuffer: ShortBuffer? = null
+    private var indexCount: Int = 0
+
+    private val vertexShaderCode = """
+        uniform mat4 uMVPMatrix;
+        uniform mat4 uModelMatrix;
+        attribute vec3 aPosition;
+        attribute vec3 aNormal;
+        attribute vec3 aColor;
+        varying vec3 vNormal;
+        varying vec3 vColor;
+        void main() {
+            vNormal = normalize(mat3(uModelMatrix) * aNormal);
+            vColor = aColor;
+            gl_Position = uMVPMatrix * vec4(aPosition, 1.0);
+        }
+    """.trimIndent()
+
+    private val fragmentShaderCode = """
+        precision mediump float;
+        varying vec3 vNormal;
+        varying vec3 vColor;
+        uniform float uWireframe;
+        void main() {
+            if (uWireframe > 0.5) {
+                gl_FragColor = vec4(0.30, 0.85, 0.98, 1.0);
+                return;
+            }
+            vec3 lightDir = normalize(vec3(0.4, 0.7, 0.9));
+            vec3 rimDir = normalize(vec3(-0.6, 0.2, -0.5));
+            float diff = max(dot(vNormal, lightDir), 0.0);
+            float rim = max(dot(vNormal, rimDir), 0.0) * 0.25;
+            vec3 lit = vColor * (0.28 + 0.72 * diff) + vec3(0.25, 0.45, 0.65) * rim;
+            gl_FragColor = vec4(lit, 1.0);
+        }
+    """.trimIndent()
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        GLES20.glClearColor(0.043f, 0.063f, 0.125f, 1.0f)
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+        val vShader = loadShader(GLES20.GL_VERTEX_SHADER, vertexShaderCode)
+        val fShader = loadShader(GLES20.GL_FRAGMENT_SHADER, fragmentShaderCode)
+        program = GLES20.glCreateProgram().also {
+            GLES20.glAttachShader(it, vShader)
+            GLES20.glAttachShader(it, fShader)
+            GLES20.glLinkProgram(it)
+        }
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        GLES20.glViewport(0, 0, width, height)
+        val ratio = width.toFloat() / height.coerceAtLeast(1).toFloat()
+        Matrix.perspectiveM(projMatrix, 0, 40f, ratio, 0.1f, 20f)
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+        val state = targetState
+        val mesh = meshGenerator.generate(state)
+        uploadBuffers(mesh)
+
+        Matrix.setLookAtM(viewMatrix, 0, 0f, 0f, cameraDistance, 0f, -0.05f, 0f, 0f, 1f, 0f)
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.rotateM(modelMatrix, 0, orbitPitch + state.pose.pitchDeg, 1f, 0f, 0f)
+        Matrix.rotateM(modelMatrix, 0, orbitYaw + state.pose.yawDeg, 0f, 1f, 0f)
+        Matrix.rotateM(modelMatrix, 0, state.pose.rollDeg, 0f, 0f, 1f)
+
+        val pv = FloatArray(16)
+        Matrix.multiplyMM(pv, 0, projMatrix, 0, viewMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, pv, 0, modelMatrix, 0)
+
+        GLES20.glUseProgram(program)
+        val posHandle = GLES20.glGetAttribLocation(program, "aPosition")
+        val normHandle = GLES20.glGetAttribLocation(program, "aNormal")
+        val colHandle = GLES20.glGetAttribLocation(program, "aColor")
+        val mvpHandle = GLES20.glGetUniformLocation(program, "uMVPMatrix")
+        val modelHandle = GLES20.glGetUniformLocation(program, "uModelMatrix")
+        val wireHandle = GLES20.glGetUniformLocation(program, "uWireframe")
+
+        GLES20.glUniformMatrix4fv(mvpHandle, 1, false, mvpMatrix, 0)
+        GLES20.glUniformMatrix4fv(modelHandle, 1, false, modelMatrix, 0)
+        val isWire = state.renderMode == RenderMode.WIREFRAME
+        GLES20.glUniform1f(wireHandle, if (isWire) 1f else 0f)
+
+        GLES20.glEnableVertexAttribArray(posHandle)
+        GLES20.glVertexAttribPointer(posHandle, 3, GLES20.GL_FLOAT, false, 0, posBuffer)
+
+        GLES20.glEnableVertexAttribArray(normHandle)
+        GLES20.glVertexAttribPointer(normHandle, 3, GLES20.GL_FLOAT, false, 0, normBuffer)
+
+        GLES20.glEnableVertexAttribArray(colHandle)
+        GLES20.glVertexAttribPointer(colHandle, 3, GLES20.GL_FLOAT, false, 0, colBuffer)
+
+        GLES20.glDrawElements(
+            if (isWire) GLES20.GL_LINES else GLES20.GL_TRIANGLES,
+            indexCount,
+            GLES20.GL_UNSIGNED_SHORT,
+            idxBuffer
+        )
+
+        GLES20.glDisableVertexAttribArray(posHandle)
+        GLES20.glDisableVertexAttribArray(normHandle)
+        GLES20.glDisableVertexAttribArray(colHandle)
+    }
+
+    private fun uploadBuffers(mesh: GnmHeadMeshGenerator.MeshBuffers) {
+        if (posBuffer == null || posBuffer!!.capacity() != mesh.positions.size) {
+            posBuffer = allocFloat(mesh.positions.size)
+            normBuffer = allocFloat(mesh.normals.size)
+            colBuffer = allocFloat(mesh.colors.size)
+            idxBuffer = ByteBuffer.allocateDirect(mesh.indices.size * 2)
+                .order(ByteOrder.nativeOrder()).asShortBuffer()
+            indexCount = mesh.indices.size
+        }
+        posBuffer!!.clear(); posBuffer!!.put(mesh.positions).position(0)
+        normBuffer!!.clear(); normBuffer!!.put(mesh.normals).position(0)
+        colBuffer!!.clear(); colBuffer!!.put(mesh.colors).position(0)
+        idxBuffer!!.clear(); idxBuffer!!.put(mesh.indices).position(0)
+    }
+
+    private fun allocFloat(size: Int): FloatBuffer =
+        ByteBuffer.allocateDirect(size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+
+    private fun loadShader(type: Int, code: String): Int =
+        GLES20.glCreateShader(type).also { shader ->
+            GLES20.glShaderSource(shader, code)
+            GLES20.glCompileShader(shader)
+        }
+}
+
+class GnmGlSurfaceView(
+    context: Context,
+    val renderer: GnmGlRenderer
+) : GLSurfaceView(context) {
+    private var prevX = 0f
+    private var prevY = 0f
+
+    init {
+        setEGLContextClientVersion(2)
+        setRenderer(renderer)
+        renderMode = RENDERMODE_CONTINUOUSLY
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.action) {
+            MotionEvent.ACTION_MOVE -> {
+                val dx = event.x - prevX
+                val dy = event.y - prevY
+                renderer.orbitYaw += dx * 0.35f
+                renderer.orbitPitch = (renderer.orbitPitch + dy * 0.35f).coerceIn(-60f, 60f)
+            }
+        }
+        prevX = event.x
+        prevY = event.y
+        return true
+    }
+}
