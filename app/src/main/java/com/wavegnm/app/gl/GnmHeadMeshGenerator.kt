@@ -171,7 +171,18 @@ class GnmHeadMeshGenerator {
             workNormals = FloatArray(stride)
             workColors = FloatArray(stride)
         }
-        System.arraycopy(data.templatePositions, 0, workPositions, 0, stride)
+        return generateInto(data, state, workPositions, workNormals, workColors)
+    }
+
+    private fun generateInto(
+        data: MeshData,
+        state: GnmHeadState,
+        outPositions: FloatArray,
+        outNormals: FloatArray,
+        outColors: FloatArray
+    ): MeshBuffers {
+        val stride = data.numVertices * 3
+        System.arraycopy(data.templatePositions, 0, outPositions, 0, stride)
 
         val id = state.identity
         val exp = state.expression
@@ -188,14 +199,14 @@ class GnmHeadMeshGenerator {
                 val w = idWeights[k]
                 if (abs(w) > 1e-4f) {
                     val base = k * stride
-                    for (i in 0 until stride) workPositions[i] += w * data.idBasis[base + i]
+                    for (i in 0 until stride) outPositions[i] += w * data.idBasis[base + i]
                 }
             }
             for (k in 0 until minOf(data.numExprBasis, expWeights.size)) {
                 val w = expWeights[k]
                 if (abs(w) > 1e-4f) {
                     val base = k * stride
-                    for (i in 0 until stride) workPositions[i] += w * data.exprBasis[base + i]
+                    for (i in 0 until stride) outPositions[i] += w * data.exprBasis[base + i]
                 }
             }
 
@@ -208,60 +219,127 @@ class GnmHeadMeshGenerator {
                 for (i in 0 until data.numVertices) {
                     val rid = data.regionIds[i].toInt()
                     if (rid in REGION_EYE_SCLERA..REGION_EYE_PUPIL) {
-                        val px = workPositions[i * 3]
-                        val py = workPositions[i * 3 + 1]
-                        val pz = workPositions[i * 3 + 2]
+                        val px = outPositions[i * 3]
+                        val py = outPositions[i * 3 + 1]
+                        val pz = outPositions[i * 3 + 2]
                         val c = if (px < 0f) data.leftEyeCenter else data.rightEyeCenter
                         val dx = px - c[0]; val dy = py - c[1]; val dz = pz - c[2]
                         val rx1 = dx * cosY + dz * sinY
                         val rz1 = -dx * sinY + dz * cosY
                         val ry2 = dy * cosP - rz1 * sinP
                         val rz2 = dy * sinP + rz1 * cosP
-                        workPositions[i * 3] = c[0] + rx1
-                        workPositions[i * 3 + 1] = c[1] + ry2
-                        workPositions[i * 3 + 2] = c[2] + rz2
+                        outPositions[i * 3] = c[0] + rx1
+                        outPositions[i * 3 + 1] = c[1] + ry2
+                        outPositions[i * 3 + 2] = c[2] + rz2
                     }
                 }
             }
         } else {
             for (i in 0 until data.numVertices) {
-                val bx = workPositions[i * 3]
-                val by = workPositions[i * 3 + 1]
-                val bz = workPositions[i * 3 + 2]
-                workPositions[i * 3] = bx * (1f + id.faceWidth * 0.14f)
-                workPositions[i * 3 + 1] = by * (1f + id.faceLength * 0.10f) -
+                val bx = outPositions[i * 3]
+                val by = outPositions[i * 3 + 1]
+                val bz = outPositions[i * 3 + 2]
+                outPositions[i * 3] = bx * (1f + id.faceWidth * 0.14f)
+                outPositions[i * 3 + 1] = by * (1f + id.faceLength * 0.10f) -
                     (if (by < -0.18f && bz > 0.25f) exp.jawOpen * 0.14f else 0f)
-                workPositions[i * 3 + 2] = bz
+                outPositions[i * 3 + 2] = bz
             }
         }
+
+        val patch = if (mode == RenderMode.SHADED) state.faceTexture else null
+        val eyeMidY3D = (data.leftEyeCenter[1] + data.rightEyeCenter[1]) * 0.5f
+        val eyeDist3D = abs(data.rightEyeCenter[0] - data.leftEyeCenter[0]).coerceAtLeast(0.15f)
+        val scale2D = if (patch != null) patch.eyeDist / eyeDist3D else 1f
+        val cosR = if (patch != null) cos(patch.rollRad) else 1f
+        val sinR = if (patch != null) sin(patch.rollRad) else 0f
 
         for (i in 0 until data.numVertices) {
             val rid = data.regionIds[i].toInt()
-            val c = if (rid == REGION_SKIN && mode != RenderMode.ANATOMY) {
-                floatArrayOf(state.skinR, state.skinG, state.skinB)
+            if (rid == REGION_SKIN && mode != RenderMode.ANATOMY) {
+                var r = state.skinR
+                var g = state.skinG
+                var b = state.skinB
+                if (patch != null) {
+                    val vx = outPositions[i * 3]
+                    val vy = outPositions[i * 3 + 1]
+                    val vz = outPositions[i * 3 + 2]
+                    if (vz > -0.05f && vy > -0.45f) {
+                        val dx3 = vx
+                        val dy3 = -(vy - eyeMidY3D)
+                        val u = patch.eyeMidX + (dx3 * cosR - dy3 * sinR) * scale2D
+                        val v = patch.eyeMidY + (dx3 * sinR + dy3 * cosR) * scale2D
+                        if (u >= 1f && u < patch.width - 2f && v >= 1f && v < patch.height - 2f) {
+                            val zBlend = ((vz + 0.05f) / 0.14f).coerceIn(0f, 1f)
+                            val yBlend = ((vy + 0.45f) / 0.18f).coerceIn(0f, 1f)
+                            val edgeX = minOf(u, patch.width - 1f - u) / (patch.width * 0.10f)
+                            val edgeY = minOf(v, patch.height - 1f - v) / (patch.height * 0.10f)
+                            val alpha = zBlend * yBlend * edgeX.coerceIn(0f, 1f) * edgeY.coerceIn(0f, 1f)
+                            if (alpha > 0.01f) {
+                                val iu = u.toInt()
+                                val iv = v.toInt()
+                                val fx = u - iu
+                                val fy = v - iv
+                                val idx00 = iv * patch.width + iu
+                                val c00 = patch.pixels[idx00]
+                                val c10 = patch.pixels[idx00 + 1]
+                                val c01 = patch.pixels[idx00 + patch.width]
+                                val c11 = patch.pixels[idx00 + patch.width + 1]
+                                val sr = bilerpChannel(c00, c10, c01, c11, fx, fy, 16)
+                                val sg = bilerpChannel(c00, c10, c01, c11, fx, fy, 8)
+                                val sb = bilerpChannel(c00, c10, c01, c11, fx, fy, 0)
+                                r = r + (sr - r) * alpha
+                                g = g + (sg - g) * alpha
+                                b = b + (sb - b) * alpha
+                            }
+                        }
+                    }
+                }
+                outColors[i * 3] = r
+                outColors[i * 3 + 1] = g
+                outColors[i * 3 + 2] = b
             } else {
-                regionColor(rid, mode)
+                val c = regionColor(rid, mode)
+                outColors[i * 3] = c[0]
+                outColors[i * 3 + 1] = c[1]
+                outColors[i * 3 + 2] = c[2]
             }
-            workColors[i * 3] = c[0]
-            workColors[i * 3 + 1] = c[1]
-            workColors[i * 3 + 2] = c[2]
         }
 
-        computeVertexNormals(workPositions, data.triIndices, workNormals)
-        return MeshBuffers(workPositions, workNormals, workColors, data.triIndices, data.wireIndices)
+        computeVertexNormals(outPositions, data.triIndices, outNormals)
+        return MeshBuffers(outPositions, outNormals, outColors, data.triIndices, data.wireIndices)
+    }
+
+    private fun bilerpChannel(c00: Int, c10: Int, c01: Int, c11: Int, fx: Float, fy: Float, shift: Int): Float {
+        val v00 = ((c00 shr shift) and 0xFF) / 255f
+        val v10 = ((c10 shr shift) and 0xFF) / 255f
+        val v01 = ((c01 shr shift) and 0xFF) / 255f
+        val v11 = ((c11 shr shift) and 0xFF) / 255f
+        val top = v00 + (v10 - v00) * fx
+        val bot = v01 + (v11 - v01) * fx
+        return top + (bot - top) * fy
     }
 
     fun exportToObj(state: GnmHeadState): String {
         val data = activeData
-        val mesh = generate(state)
-        val sb = StringBuilder(128 * 1024)
+        val stride = data.numVertices * 3
+        val mesh = generateInto(
+            data,
+            state,
+            FloatArray(stride),
+            FloatArray(stride),
+            FloatArray(stride)
+        )
+        val sb = StringBuilder(160 * 1024)
         sb.appendLine("# WaveGNM 3D Head Export (google/GNM v4 Head, vertices=${data.numVertices})")
         val vCount = mesh.positions.size / 3
         for (i in 0 until vCount) {
             sb.append("v ")
                 .append(mesh.positions[i * 3]).append(' ')
                 .append(mesh.positions[i * 3 + 1]).append(' ')
-                .append(mesh.positions[i * 3 + 2]).append('\n')
+                .append(mesh.positions[i * 3 + 2]).append(' ')
+                .append(mesh.colors[i * 3]).append(' ')
+                .append(mesh.colors[i * 3 + 1]).append(' ')
+                .append(mesh.colors[i * 3 + 2]).append('\n')
         }
         for (i in 0 until vCount) {
             sb.append("vn ")

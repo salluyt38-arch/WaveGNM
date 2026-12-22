@@ -38,6 +38,26 @@ data class GnmPoseParams(
     val gazePitchDeg: Float = 0f
 )
 
+/**
+ * Aligned 2D face RGB patch extracted from live camera or photo for real-time
+ * projective same-face texture mapping onto the 17.8K GNM v4 3D Head mesh.
+ */
+class FaceTexturePatch(
+    val width: Int,
+    val height: Int,
+    val pixels: IntArray,
+    val eyeMidX: Float,
+    val eyeMidY: Float,
+    val eyeDist: Float,
+    val rollRad: Float,
+    val id: Long
+) {
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is FaceTexturePatch && id == other.id)
+
+    override fun hashCode(): Int = id.hashCode()
+}
+
 data class GnmHeadState(
     val identity: GnmIdentityParams = GnmIdentityParams(),
     val expression: GnmExpressionParams = GnmExpressionParams(),
@@ -45,5 +65,6 @@ data class GnmHeadState(
     val renderMode: RenderMode = RenderMode.SHADED,
     val skinR: Float = 0.86f,
     val skinG: Float = 0.72f,
-    val skinB: Float = 0.63f
+    val skinB: Float = 0.63f,
+    val faceTexture: FaceTexturePatch? = null
 )

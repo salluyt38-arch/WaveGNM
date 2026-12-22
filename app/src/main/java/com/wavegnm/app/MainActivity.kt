@@ -286,7 +286,9 @@ class MainActivity : ComponentActivity() {
         }
         val mBtn = makeButton("Download GLR", "#1E293B", "#4CC9F0") {
             when (vm.modelState.value) {
-                is ModelDownloadState.Ready -> vm.clearGlrModelCache()
+                is ModelDownloadState.Ready -> {
+                    Toast.makeText(this, "Google GNM GLR 729-pt model is active & locked", Toast.LENGTH_SHORT).show()
+                }
                 is ModelDownloadState.Downloading -> {}
                 else -> vm.downloadAndLoadGlrModel()
             }
@@ -478,23 +480,28 @@ class MainActivity : ComponentActivity() {
                     .build()
 
                 var lastMs = 0L
+                var frameBusy = false
                 analysis.setAnalyzer(cameraExecutor) { proxy ->
                     val now = System.currentTimeMillis()
-                    if (now - lastMs >= 66L) {
+                    if (!frameBusy && now - lastMs >= 66L) {
+                        frameBusy = true
                         lastMs = now
-                        val raw = proxy.toBitmap()
-                        val rot = proxy.imageInfo.rotationDegrees.toFloat()
-                        val m = Matrix().apply {
-                            postRotate(rot)
-                            if (useFrontCamera) postScale(-1f, 1f)
-                        }
-                        val oriented = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
-                        if (raw !== oriented) raw.recycle()
-                        frameAspectRatio = oriented.width.toFloat() / oriented.height.coerceAtLeast(1)
+                        var oriented: Bitmap? = null
                         try {
+                            val raw = proxy.toBitmap()
+                            val rot = proxy.imageInfo.rotationDegrees.toFloat()
+                            val m = Matrix().apply {
+                                postRotate(rot)
+                                if (useFrontCamera) postScale(-1f, 1f)
+                            }
+                            oriented = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+                            if (raw !== oriented) raw.recycle()
+                            frameAspectRatio = oriented.width.toFloat() / oriented.height.coerceAtLeast(1)
                             vm.onCameraFrame(oriented)
+                        } catch (_: Throwable) {
                         } finally {
-                            oriented.recycle()
+                            oriented?.recycle()
+                            frameBusy = false
                         }
                     }
                     proxy.close()
@@ -533,9 +540,9 @@ class MainActivity : ComponentActivity() {
                 btn.isEnabled = false
             }
             is ModelDownloadState.Ready -> {
-                lbl.text = "GNM GLR 729-pt Ready (#${st.sha256Short})"
+                lbl.text = "GNM GLR 729-pt Active (#${st.sha256Short})"
                 lbl.setTextColor(Color.parseColor("#4ADE80"))
-                btn.text = "Clear"
+                btn.text = "Active ✓"
                 btn.isEnabled = true
             }
             is ModelDownloadState.Error -> {
@@ -605,7 +612,9 @@ private class LandmarkOverlayView(context: Context) : View(context) {
         color = Color.parseColor("#4CC9F0")
         style = Paint.Style.FILL
     }
+    @Volatile
     private var pts = FloatArray(0)
+    @Volatile
     private var frameAspect = 0.75f
 
     fun updatePoints(points: FloatArray, aspect: Float) {

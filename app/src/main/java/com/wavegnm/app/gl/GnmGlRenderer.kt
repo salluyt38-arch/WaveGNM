@@ -77,11 +77,11 @@ class GnmGlRenderer(
                 gl_FragColor = vec4(0.30, 0.85, 0.98, 1.0);
                 return;
             }
-            vec3 lightDir = normalize(vec3(0.4, 0.7, 0.9));
+            vec3 lightDir = normalize(vec3(0.2, 0.5, 1.0));
             vec3 rimDir = normalize(vec3(-0.6, 0.2, -0.5));
             float diff = max(dot(vNormal, lightDir), 0.0);
-            float rim = max(dot(vNormal, rimDir), 0.0) * 0.25;
-            vec3 lit = vColor * (0.28 + 0.72 * diff) + vec3(0.25, 0.45, 0.65) * rim;
+            float rim = max(dot(vNormal, rimDir), 0.0) * 0.18;
+            vec3 lit = vColor * (0.45 + 0.55 * diff) + vec3(0.22, 0.40, 0.60) * rim;
             gl_FragColor = vec4(lit, 1.0);
         }
     """.trimIndent()
@@ -92,6 +92,7 @@ class GnmGlRenderer(
         GLES20.glEnable(GLES20.GL_CULL_FACE)
         GLES20.glCullFace(GLES20.GL_BACK)
         lastRenderedState = null
+        posBuffer = null
 
         val vShader = loadShader(GLES20.GL_VERTEX_SHADER, vertexShaderCode)
         val fShader = loadShader(GLES20.GL_FRAGMENT_SHADER, fragmentShaderCode)

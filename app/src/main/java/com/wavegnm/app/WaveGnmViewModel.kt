@@ -56,7 +56,7 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
     private val _landmarksNormalized = MutableStateFlow(FloatArray(0))
     val landmarksNormalized: StateFlow<FloatArray> = _landmarksNormalized.asStateFlow()
 
-    private val _aiStatus = MutableStateFlow("Download GNM GLR (33 MB) or add AI Key for Live 3D Mirror")
+    private val _aiStatus = MutableStateFlow("Same-Face 3D Ready! (Tap Download GLR for 729-pt precision)")
     val aiStatus: StateFlow<String> = _aiStatus.asStateFlow()
 
     private val _isLiveActive = MutableStateFlow(true)
@@ -119,9 +119,10 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                         gazePitchDeg = lerp(cur.pose.gazePitchDeg, tgt.pose.gazePitchDeg, a)
                     ),
                     renderMode = tgt.renderMode,
-                    skinR = lerp(cur.skinR, tgt.skinR, 0.1f),
-                    skinG = lerp(cur.skinG, tgt.skinG, 0.1f),
-                    skinB = lerp(cur.skinB, tgt.skinB, 0.1f)
+                    skinR = lerp(cur.skinR, tgt.skinR, 0.15f),
+                    skinG = lerp(cur.skinG, tgt.skinG, 0.15f),
+                    skinB = lerp(cur.skinB, tgt.skinB, 0.15f),
+                    faceTexture = tgt.faceTexture
                 )
                 delay(33L)
             }
@@ -226,13 +227,13 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
     fun onCameraFrame(bitmap: Bitmap) {
         if (_mode.value != WaveGnmMode.LIVE_CAMERA || !_isLiveActive.value) return
 
-        // 1. Real-time on-device Google GNM GLR (729 landmarks + skin tone + pose + expression)
+        // 1. Real-time on-device Same-Face 3D projection (729-pt GLR if loaded, or built-in OS FaceDetector fallback)
         val glrLoaded = glrEngine.isLoaded()
-        if (glrLoaded) {
-            glrEngine.infer(bitmap, _targetState.value.renderMode)?.let { glr ->
+        glrEngine.infer(bitmap, _targetState.value.renderMode)?.let { glr ->
+            if (glr.isFullGlr) {
                 _landmarksNormalized.value = glr.landmarksNormalized
-                _targetState.value = glr.headState
             }
+            _targetState.value = glr.headState
         }
 
         // 2. Optional BYOK AI API (enhances identity/eyelids/tongue if configured)
@@ -247,25 +248,20 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val res = GnmAiEngine(settings).analyzeFaceBitmap(copy, _targetState.value.renderMode)
                 res.onSuccess { out ->
-                    if (glrLoaded) {
-                        // Keep GLR real-time pose/mouth, merge AI identity + eye blinks + tongue
-                        _targetState.update { cur ->
-                            cur.copy(
-                                identity = out.headState.identity,
-                                expression = cur.expression.copy(
-                                    eyeBlinkLeft = out.headState.expression.eyeBlinkLeft,
-                                    eyeBlinkRight = out.headState.expression.eyeBlinkRight,
-                                    tongueOut = out.headState.expression.tongueOut
-                                )
-                            )
-                        }
-                        _aiStatus.value = "GLR 729-pt + ${out.summary}"
-                    } else {
-                        _targetState.value = out.headState
-                        _aiStatus.value = out.summary
+                    _targetState.update { cur ->
+                        cur.copy(
+                            identity = out.headState.identity,
+                            expression = cur.expression.copy(
+                                eyeBlinkLeft = out.headState.expression.eyeBlinkLeft,
+                                eyeBlinkRight = out.headState.expression.eyeBlinkRight,
+                                tongueOut = out.headState.expression.tongueOut
+                            ),
+                            pose = if (glrLoaded) cur.pose else out.headState.pose
+                        )
                     }
+                    _aiStatus.value = if (glrLoaded) "GLR 729-pt + ${out.summary}" else "Same-Face + ${out.summary}"
                 }.onFailure { err ->
-                    if (!glrLoaded) _aiStatus.value = "AI Error: ${err.localizedMessage?.take(80)}"
+                    if (!glrLoaded) _aiStatus.value = "Same-Face 3D (AI: ${err.localizedMessage?.take(50)})"
                 }
             } finally {
                 copy.recycle()
@@ -276,42 +272,49 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
 
     fun reconstructFromPhoto(uri: Uri) {
         val settings = visionConfig.load()
-        if (settings == null && !glrEngine.isLoaded()) {
-            _aiStatus.value = "Download GLR (33 MB) or add AI Key first!"
-            return
-        }
         viewModelScope.launch {
             _isProcessing.value = true
-            _aiStatus.value = "Reconstructing 3D GNM Head from photo..."
+            _aiStatus.value = "Reconstructing Same-Face 3D GNM Head from photo..."
             try {
                 val (bmp, aiRes, glrRes) = withContext(Dispatchers.IO) {
                     val decoded = decodeDownsampledBitmap(uri, maxDim = 768)
-                    val gRes = if (glrEngine.isLoaded()) glrEngine.infer(decoded, _targetState.value.renderMode) else null
+                    val gRes = glrEngine.infer(decoded, _targetState.value.renderMode)
                     val aRes = settings?.let { GnmAiEngine(it).analyzeFaceBitmap(decoded, _targetState.value.renderMode) }
                     Triple(decoded, aRes, gRes)
                 }
                 _reconstructPreview.value = bmp
-                glrRes?.let { _landmarksNormalized.value = it.landmarksNormalized }
+                glrRes?.let {
+                    if (it.isFullGlr) _landmarksNormalized.value = it.landmarksNormalized
+                }
 
                 if (aiRes != null) {
                     aiRes.onSuccess { out ->
                         _targetState.value = out.headState.copy(
                             skinR = glrRes?.headState?.skinR ?: out.headState.skinR,
                             skinG = glrRes?.headState?.skinG ?: out.headState.skinG,
-                            skinB = glrRes?.headState?.skinB ?: out.headState.skinB
+                            skinB = glrRes?.headState?.skinB ?: out.headState.skinB,
+                            faceTexture = glrRes?.headState?.faceTexture
                         )
-                        _aiStatus.value = if (glrRes != null) "GLR (${glrRes.numLandmarks} pts) + ${out.summary}" else out.summary
+                        _aiStatus.value = if (glrRes != null && glrRes.isFullGlr) {
+                            "GLR (${glrRes.numLandmarks} pts) + ${out.summary}"
+                        } else {
+                            "Same-Face 3D + ${out.summary}"
+                        }
                     }.onFailure { err ->
                         if (glrRes != null) {
                             _targetState.value = glrRes.headState
-                            _aiStatus.value = "GLR (${glrRes.numLandmarks} pts) fitted"
+                            _aiStatus.value = if (glrRes.isFullGlr) "GLR (${glrRes.numLandmarks} pts) fitted" else "Same-Face 3D fitted from photo"
                         } else {
                             _aiStatus.value = "AI Error: ${err.localizedMessage}"
                         }
                     }
                 } else if (glrRes != null) {
                     _targetState.value = glrRes.headState
-                    _aiStatus.value = "Fitted with GNM GLR (${glrRes.numLandmarks} landmarks)"
+                    _aiStatus.value = if (glrRes.isFullGlr) {
+                        "Fitted with GNM GLR (${glrRes.numLandmarks} landmarks)"
+                    } else {
+                        "Same-Face 3D fitted from photo!"
+                    }
                 }
             } catch (e: Exception) {
                 _aiStatus.value = "Photo error: ${e.localizedMessage}"
@@ -323,10 +326,6 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
 
     fun reconstructFromVideo(uri: Uri) {
         val settings = visionConfig.load()
-        if (settings == null && !glrEngine.isLoaded()) {
-            _aiStatus.value = "Download GLR (33 MB) or add AI Key first!"
-            return
-        }
         viewModelScope.launch {
             _isProcessing.value = true
             _aiStatus.value = "Sampling video frames for 3D GNM reconstruction..."
@@ -347,17 +346,22 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                             val f = retriever.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST)
                                 ?: retriever.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                             if (f != null) {
-                                val g = if (glrEngine.isLoaded()) glrEngine.infer(f, _targetState.value.renderMode) else null
+                                val g = glrEngine.infer(f, _targetState.value.renderMode)
+                                var kept = false
                                 if (g != null) {
                                     sumWidth += g.headState.identity.faceWidth
                                     glrCount++
-                                    if (bestGlr == null || g.headState.expression.jawOpen > bestGlr.headState.expression.jawOpen) {
+                                    if (bestGlr == null || (g.faceDetected && !bestGlr.faceDetected) || g.headState.expression.jawOpen > bestGlr.headState.expression.jawOpen) {
+                                        bestFrame?.recycle()
                                         bestGlr = g
                                         bestFrame = f
+                                        kept = true
                                     }
                                 } else if (bestFrame == null) {
                                     bestFrame = f
+                                    kept = true
                                 }
+                                if (!kept) f.recycle()
                             }
                         }
                         val chosen = bestFrame ?: throw IllegalStateException("Could not decode video frame")
@@ -372,23 +376,38 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 _reconstructPreview.value = bmp
-                glrRes?.let { _landmarksNormalized.value = it.landmarksNormalized }
+                glrRes?.let {
+                    if (it.isFullGlr) _landmarksNormalized.value = it.landmarksNormalized
+                }
 
                 if (aiRes != null) {
                     aiRes.onSuccess { out ->
-                        _targetState.value = out.headState
-                        _aiStatus.value = if (glrRes != null) "Video GLR (${glrRes.numLandmarks} pts) + ${out.summary}" else out.summary
+                        _targetState.value = out.headState.copy(
+                            skinR = glrRes?.headState?.skinR ?: out.headState.skinR,
+                            skinG = glrRes?.headState?.skinG ?: out.headState.skinG,
+                            skinB = glrRes?.headState?.skinB ?: out.headState.skinB,
+                            faceTexture = glrRes?.headState?.faceTexture
+                        )
+                        _aiStatus.value = if (glrRes != null && glrRes.isFullGlr) {
+                            "Video GLR (${glrRes.numLandmarks} pts) + ${out.summary}"
+                        } else {
+                            "Video Same-Face + ${out.summary}"
+                        }
                     }.onFailure {
                         if (glrRes != null) {
                             _targetState.value = glrRes.headState
-                            _aiStatus.value = "Video fitted with GNM GLR (${glrRes.numLandmarks} pts)"
+                            _aiStatus.value = if (glrRes.isFullGlr) "Video fitted with GNM GLR (${glrRes.numLandmarks} pts)" else "Video Same-Face 3D fitted"
                         } else {
                             _aiStatus.value = "AI Error: ${it.localizedMessage}"
                         }
                     }
                 } else if (glrRes != null) {
                     _targetState.value = glrRes.headState
-                    _aiStatus.value = "Video fitted with GNM GLR (${glrRes.numLandmarks} landmarks)"
+                    _aiStatus.value = if (glrRes.isFullGlr) {
+                        "Video fitted with GNM GLR (${glrRes.numLandmarks} landmarks)"
+                    } else {
+                        "Video Same-Face 3D fitted!"
+                    }
                 }
             } catch (e: Exception) {
                 _aiStatus.value = "Video error: ${e.localizedMessage}"
