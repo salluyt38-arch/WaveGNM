@@ -15,16 +15,11 @@ android {
         applicationId = "com.wavegnm.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.4.0"
-    }
+        versionCode = 10
+        versionName = "1.5.0"
 
-    splits {
-        abi {
-            isEnable = true
-            reset()
-            include("arm64-v8a", "armeabi-v7a")
-            isUniversalApk = false
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
 
@@ -70,7 +65,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("bin", "tflite")
+        noCompress += listOf("bin", "gz", "tflite")
     }
 
     packaging {

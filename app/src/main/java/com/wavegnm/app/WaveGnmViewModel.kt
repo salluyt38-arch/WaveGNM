@@ -53,14 +53,14 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
     private val _headState = MutableStateFlow(GnmHeadState())
     val headState: StateFlow<GnmHeadState> = _headState.asStateFlow()
 
-    private val _aiStatus = MutableStateFlow(
-        if (visionConfig.configured) "AI Ready (${visionConfig.load()?.effectiveProvider?.label})"
-        else "API Key required to run 3D AI"
-    )
+    private val _landmarksNormalized = MutableStateFlow(FloatArray(0))
+    val landmarksNormalized: StateFlow<FloatArray> = _landmarksNormalized.asStateFlow()
+
+    private val _aiStatus = MutableStateFlow("Download GNM GLR (33 MB) or add AI Key for Live 3D Mirror")
     val aiStatus: StateFlow<String> = _aiStatus.asStateFlow()
 
-    private val _isLiveAiActive = MutableStateFlow(false)
-    val isLiveAiActive: StateFlow<Boolean> = _isLiveAiActive.asStateFlow()
+    private val _isLiveActive = MutableStateFlow(true)
+    val isLiveActive: StateFlow<Boolean> = _isLiveActive.asStateFlow()
 
     private val _isProcessing = MutableStateFlow(false)
     val isProcessing: StateFlow<Boolean> = _isProcessing.asStateFlow()
@@ -84,14 +84,16 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
             }
             modelManager.refreshState()
             modelManager.getModelFileOrNull()?.let { file ->
-                glrEngine.loadModel(file, modelManager.getMetadataFileOrNull())
+                if (glrEngine.loadModel(file, modelManager.getMetadataFileOrNull())) {
+                    _aiStatus.value = "GNM GLR 729-pt Live Mirror Ready"
+                }
             }
         }
         smoothJob = viewModelScope.launch(Dispatchers.Default) {
             while (isActive) {
                 val cur = _headState.value
                 val tgt = _targetState.value
-                val a = 0.25f
+                val a = 0.28f
                 _headState.value = GnmHeadState(
                     identity = GnmIdentityParams(
                         faceWidth = lerp(cur.identity.faceWidth, tgt.identity.faceWidth, a),
@@ -116,7 +118,10 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                         gazeYawDeg = lerp(cur.pose.gazeYawDeg, tgt.pose.gazeYawDeg, a),
                         gazePitchDeg = lerp(cur.pose.gazePitchDeg, tgt.pose.gazePitchDeg, a)
                     ),
-                    renderMode = tgt.renderMode
+                    renderMode = tgt.renderMode,
+                    skinR = lerp(cur.skinR, tgt.skinR, 0.1f),
+                    skinG = lerp(cur.skinG, tgt.skinG, 0.1f),
+                    skinB = lerp(cur.skinB, tgt.skinB, 0.1f)
                 )
                 delay(33L)
             }
@@ -136,8 +141,12 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             modelManager.downloadGlrEdgeModel()
             modelManager.getModelFileOrNull()?.let { file ->
-                withContext(Dispatchers.IO) {
+                val ok = withContext(Dispatchers.IO) {
                     glrEngine.loadModel(file, modelManager.getMetadataFileOrNull())
+                }
+                if (ok) {
+                    _isLiveActive.value = true
+                    _aiStatus.value = "GNM GLR 729-pt Live Mirror Active!"
                 }
             }
         }
@@ -146,13 +155,14 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
     fun clearGlrModelCache() {
         viewModelScope.launch {
             glrEngine.close()
+            _landmarksNormalized.value = FloatArray(0)
             modelManager.clearCache()
+            _aiStatus.value = "GLR cache cleared"
         }
     }
 
     fun selectMode(newMode: WaveGnmMode) {
         if (newMode != WaveGnmMode.AUDIO_WAVE && _isAudioRunning.value) stopAudioWave()
-        if (newMode != WaveGnmMode.LIVE_CAMERA && _isLiveAiActive.value) _isLiveAiActive.value = false
         _mode.value = newMode
     }
 
@@ -175,19 +185,18 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
         _headState.value = GnmHeadState(renderMode = rm)
     }
 
-    fun toggleLiveAi(): Boolean {
-        if (!visionConfig.configured && !glrEngine.isLoaded()) {
-            _aiStatus.value = "Configure AI API Key or download GNM GLR!"
-            return false
-        }
-        val next = !_isLiveAiActive.value
-        _isLiveAiActive.value = next
+    fun toggleLiveTracking(): Boolean {
+        val next = !_isLiveActive.value
+        _isLiveActive.value = next
         _aiStatus.value = if (next) {
-            if (glrEngine.isLoaded()) "Hybrid Mirror active (GLR 729-pt + AI API)" else "Live AI Mirror active..."
-        } else {
-            "Live Mirror paused"
-        }
-        return true
+            when {
+                glrEngine.isLoaded() && visionConfig.configured -> "Hybrid Mirror Active (GLR 729-pt + AI API)"
+                glrEngine.isLoaded() -> "GNM GLR 729-pt Mirror Active"
+                visionConfig.configured -> "AI API Mirror Active"
+                else -> "Tap 'Download GLR' (33 MB) or 'AI Key' to track!"
+            }
+        } else "Live Mirror paused"
+        return next
     }
 
     fun testAndSaveProvider(
@@ -215,28 +224,18 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onCameraFrame(bitmap: Bitmap) {
-        if (_mode.value != WaveGnmMode.LIVE_CAMERA || !_isLiveAiActive.value) return
+        if (_mode.value != WaveGnmMode.LIVE_CAMERA || !_isLiveActive.value) return
 
-        // 1. If official Google GNM GLR (33 MB) is downloaded, run real-time 729-pt landmark tracking
-        if (glrEngine.isLoaded()) {
+        // 1. Real-time on-device Google GNM GLR (729 landmarks + skin tone + pose + expression)
+        val glrLoaded = glrEngine.isLoaded()
+        if (glrLoaded) {
             glrEngine.infer(bitmap, _targetState.value.renderMode)?.let { glr ->
-                _targetState.update { cur ->
-                    cur.copy(
-                        expression = cur.expression.copy(
-                            jawOpen = glr.headState.expression.jawOpen,
-                            mouthSmile = glr.headState.expression.mouthSmile,
-                            browRaise = glr.headState.expression.browRaise
-                        ),
-                        pose = cur.pose.copy(
-                            yawDeg = glr.headState.pose.yawDeg,
-                            pitchDeg = glr.headState.pose.pitchDeg
-                        )
-                    )
-                }
+                _landmarksNormalized.value = glr.landmarksNormalized
+                _targetState.value = glr.headState
             }
         }
 
-        // 2. Periodically refine full identity/blink/gaze/tongue via BYOK AI API
+        // 2. Optional BYOK AI API (enhances identity/eyelids/tongue if configured)
         val settings = visionConfig.load() ?: return
         val now = System.currentTimeMillis()
         if (aiInFlight || now - lastAiCallMs < liveIntervalMs) return
@@ -248,11 +247,25 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val res = GnmAiEngine(settings).analyzeFaceBitmap(copy, _targetState.value.renderMode)
                 res.onSuccess { out ->
-                    _targetState.value = out.headState
-                    val prefix = if (glrEngine.isLoaded()) "GLR 729-pt + " else ""
-                    _aiStatus.value = "$prefix${out.summary}"
+                    if (glrLoaded) {
+                        // Keep GLR real-time pose/mouth, merge AI identity + eye blinks + tongue
+                        _targetState.update { cur ->
+                            cur.copy(
+                                identity = out.headState.identity,
+                                expression = cur.expression.copy(
+                                    eyeBlinkLeft = out.headState.expression.eyeBlinkLeft,
+                                    eyeBlinkRight = out.headState.expression.eyeBlinkRight,
+                                    tongueOut = out.headState.expression.tongueOut
+                                )
+                            )
+                        }
+                        _aiStatus.value = "GLR 729-pt + ${out.summary}"
+                    } else {
+                        _targetState.value = out.headState
+                        _aiStatus.value = out.summary
+                    }
                 }.onFailure { err ->
-                    _aiStatus.value = "AI Error: ${err.localizedMessage?.take(80)}"
+                    if (!glrLoaded) _aiStatus.value = "AI Error: ${err.localizedMessage?.take(80)}"
                 }
             } finally {
                 copy.recycle()
@@ -264,7 +277,7 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
     fun reconstructFromPhoto(uri: Uri) {
         val settings = visionConfig.load()
         if (settings == null && !glrEngine.isLoaded()) {
-            _aiStatus.value = "API Key or GLR Model required!"
+            _aiStatus.value = "Download GLR (33 MB) or add AI Key first!"
             return
         }
         viewModelScope.launch {
@@ -277,18 +290,21 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                     val aRes = settings?.let { GnmAiEngine(it).analyzeFaceBitmap(decoded, _targetState.value.renderMode) }
                     Triple(decoded, aRes, gRes)
                 }
-                val old = _reconstructPreview.value
                 _reconstructPreview.value = bmp
-                if (old != null && old !== bmp && !old.isRecycled) old.recycle()
+                glrRes?.let { _landmarksNormalized.value = it.landmarksNormalized }
 
                 if (aiRes != null) {
                     aiRes.onSuccess { out ->
-                        _targetState.value = out.headState
+                        _targetState.value = out.headState.copy(
+                            skinR = glrRes?.headState?.skinR ?: out.headState.skinR,
+                            skinG = glrRes?.headState?.skinG ?: out.headState.skinG,
+                            skinB = glrRes?.headState?.skinB ?: out.headState.skinB
+                        )
                         _aiStatus.value = if (glrRes != null) "GLR (${glrRes.numLandmarks} pts) + ${out.summary}" else out.summary
                     }.onFailure { err ->
                         if (glrRes != null) {
                             _targetState.value = glrRes.headState
-                            _aiStatus.value = "GLR (${glrRes.numLandmarks} pts) fitted (AI err: ${err.localizedMessage?.take(40)})"
+                            _aiStatus.value = "GLR (${glrRes.numLandmarks} pts) fitted"
                         } else {
                             _aiStatus.value = "AI Error: ${err.localizedMessage}"
                         }
@@ -308,12 +324,12 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
     fun reconstructFromVideo(uri: Uri) {
         val settings = visionConfig.load()
         if (settings == null && !glrEngine.isLoaded()) {
-            _aiStatus.value = "API Key or GLR Model required!"
+            _aiStatus.value = "Download GLR (33 MB) or add AI Key first!"
             return
         }
         viewModelScope.launch {
             _isProcessing.value = true
-            _aiStatus.value = "Extracting video frame for 3D GNM reconstruction..."
+            _aiStatus.value = "Sampling video frames for 3D GNM reconstruction..."
             try {
                 val (bmp, aiRes, glrRes) = withContext(Dispatchers.IO) {
                     val ctx = getApplication<Application>()
@@ -322,30 +338,52 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                         retriever.setDataSource(ctx, uri)
                         val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                             ?.toLongOrNull()?.coerceAtLeast(500L) ?: 2000L
-                        val frame = retriever.getFrameAtTime(durMs * 500L, MediaMetadataRetriever.OPTION_CLOSEST)
-                            ?: retriever.getFrameAtTime(durMs * 500L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                            ?: throw IllegalStateException("Could not decode video frame")
-                        val gRes = if (glrEngine.isLoaded()) glrEngine.infer(frame, _targetState.value.renderMode) else null
-                        val aRes = settings?.let { GnmAiEngine(it).analyzeFaceBitmap(frame, _targetState.value.renderMode) }
-                        Triple(frame, aRes, gRes)
+                        var bestFrame: Bitmap? = null
+                        var bestGlr: com.wavegnm.app.gnm.GlrResult? = null
+                        var sumWidth = 0f; var glrCount = 0
+
+                        for (i in 0 until 4) {
+                            val tUs = (durMs * 1000L * (i + 1)) / 5L
+                            val f = retriever.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                                ?: retriever.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            if (f != null) {
+                                val g = if (glrEngine.isLoaded()) glrEngine.infer(f, _targetState.value.renderMode) else null
+                                if (g != null) {
+                                    sumWidth += g.headState.identity.faceWidth
+                                    glrCount++
+                                    if (bestGlr == null || g.headState.expression.jawOpen > bestGlr.headState.expression.jawOpen) {
+                                        bestGlr = g
+                                        bestFrame = f
+                                    }
+                                } else if (bestFrame == null) {
+                                    bestFrame = f
+                                }
+                            }
+                        }
+                        val chosen = bestFrame ?: throw IllegalStateException("Could not decode video frame")
+                        val mergedGlr = bestGlr?.let {
+                            val avgW = sumWidth / glrCount.coerceAtLeast(1)
+                            it.copy(headState = it.headState.copy(identity = it.headState.identity.copy(faceWidth = avgW)))
+                        }
+                        val aRes = settings?.let { GnmAiEngine(it).analyzeFaceBitmap(chosen, _targetState.value.renderMode) }
+                        Triple(chosen, aRes, mergedGlr)
                     } finally {
                         retriever.release()
                     }
                 }
-                val old = _reconstructPreview.value
                 _reconstructPreview.value = bmp
-                if (old != null && old !== bmp && !old.isRecycled) old.recycle()
+                glrRes?.let { _landmarksNormalized.value = it.landmarksNormalized }
 
                 if (aiRes != null) {
                     aiRes.onSuccess { out ->
                         _targetState.value = out.headState
-                        _aiStatus.value = if (glrRes != null) "GLR (${glrRes.numLandmarks} pts) + ${out.summary}" else out.summary
-                    }.onFailure { err ->
+                        _aiStatus.value = if (glrRes != null) "Video GLR (${glrRes.numLandmarks} pts) + ${out.summary}" else out.summary
+                    }.onFailure {
                         if (glrRes != null) {
                             _targetState.value = glrRes.headState
-                            _aiStatus.value = "GLR (${glrRes.numLandmarks} pts) fitted"
+                            _aiStatus.value = "Video fitted with GNM GLR (${glrRes.numLandmarks} pts)"
                         } else {
-                            _aiStatus.value = "AI Error: ${err.localizedMessage}"
+                            _aiStatus.value = "AI Error: ${it.localizedMessage}"
                         }
                     }
                 } else if (glrRes != null) {
@@ -415,6 +453,5 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
         smoothJob?.cancel()
         audioWaveDriver.stop()
         glrEngine.close()
-        _reconstructPreview.value?.recycle()
     }
 }

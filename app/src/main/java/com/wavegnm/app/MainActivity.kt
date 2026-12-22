@@ -1,15 +1,16 @@
 package com.wavegnm.app
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
-import android.net.Uri
 import android.os.Bundle
-import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -35,10 +36,10 @@ import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
 
 /**
- * Pure Android View MainActivity structured like WaveGuard:
- * - Zero Jetpack Compose / Material3 / LiteRT / ML Kit dependencies
- * - Page.SETUP: BYOK Custom AI Provider API Key Gate
- * - Page.HOME: Top OpenGL ES 3D GNM Head + Live Mirror / Photo-Video / Wave Talk
+ * Pure Android View MainActivity (WaveGuard architecture):
+ * - Opens directly into 3D Studio (no hard AI-key lock: works with Google GNM GLR 729-pt AND/OR BYOK AI API)
+ * - Top: OpenGL ES 17.8K GNM v4 Head (orbit + pinch-to-zoom + skin tone + gaze)
+ * - Bottom: Live 3D Mirror (CameraX + 729-pt LandmarkOverlayView), Photo/Video Reconstructor, Wave Talk
  */
 class MainActivity : ComponentActivity() {
 
@@ -52,10 +53,14 @@ class MainActivity : ComponentActivity() {
     private lateinit var glRenderer: GnmGlRenderer
     private var glView: GnmGlSurfaceView? = null
     private var previewView: PreviewView? = null
+    private var landmarkOverlay: LandmarkOverlayView? = null
     private var useFrontCamera = true
+    @Volatile
+    private var frameAspectRatio = 0.75f
 
     private var modeContainer: FrameLayout? = null
     private var photoPreviewImg: ImageView? = null
+    private var photoOverlay: LandmarkOverlayView? = null
 
     private val cameraPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -99,8 +104,14 @@ class MainActivity : ComponentActivity() {
             }
         }
         lifecycleScope.launch {
-            vm.modelState.collect { st ->
-                updateModelBar(st)
+            vm.modelState.collect { st -> updateModelBar(st) }
+        }
+        lifecycleScope.launch {
+            vm.landmarksNormalized.collect { pts ->
+                landmarkOverlay?.updatePoints(pts, frameAspectRatio)
+                val bmp = vm.reconstructPreview.value
+                val aspect = if (bmp != null) bmp.width.toFloat() / bmp.height.coerceAtLeast(1) else 1f
+                photoOverlay?.updatePoints(pts, aspect)
             }
         }
         lifecycleScope.launch {
@@ -116,7 +127,8 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        if (vm.visionConfig.configured) showHome() else showSetup(canCancel = false)
+        // Open directly to 3D Studio so Google GNM GLR works without forcing an AI Key first
+        showHome()
     }
 
     override fun onResume() {
@@ -134,10 +146,11 @@ class MainActivity : ComponentActivity() {
         cameraExecutor.shutdown()
     }
 
-    private fun showSetup(canCancel: Boolean) {
+    private fun showSetup() {
         rootLayout.removeAllViews()
         glView = null
         previewView = null
+        landmarkOverlay = null
 
         val scroll = ScrollView(this).apply { isFillViewport = true }
         val card = LinearLayout(this).apply {
@@ -146,12 +159,12 @@ class MainActivity : ComponentActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "WaveGNM — AI Provider Setup"
-            textSize = 22f
+            text = "WaveGNM — AI Provider Setup (Optional)"
+            textSize = 20f
             setTextColor(Color.parseColor("#4CC9F0"))
         }
         val subtitle = TextView(this).apply {
-            text = "Custom Provider AI API Key lagayein — isi se Live 3D Face Mirror, Photo/Video Reconstruction aur 3D Avatar banega."
+            text = "Optional: Apna Custom AI API Key lagayein (Gemini, OpenAI, OpenRouter, Groq, Custom URL). Bina key ke bhi Google GNM GLR 729-pt offline chalta hai."
             textSize = 13f
             setTextColor(Color.parseColor("#CBD5E1"))
             setPadding(0, dp(6), 0, dp(16))
@@ -174,7 +187,7 @@ class MainActivity : ComponentActivity() {
         val modelInput = makeInput("Model Name (e.g. gemini-2.5-flash, gpt-4o-mini)", existing?.model.orEmpty())
 
         statusLabel = TextView(this).apply {
-            text = "API Key required"
+            text = vm.aiStatus.value
             textSize = 12f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, dp(10), 0, dp(10))
@@ -187,12 +200,7 @@ class MainActivity : ComponentActivity() {
                 statusLabel.text = "Please enter a valid AI API key!"
                 return@makeButton
             }
-            vm.testAndSaveProvider(
-                provider = prov,
-                apiKey = key,
-                baseUrl = urlInput.text.toString(),
-                model = modelInput.text.toString()
-            ) { res ->
+            vm.testAndSaveProvider(prov, key, urlInput.text.toString(), modelInput.text.toString()) { res ->
                 res.onSuccess {
                     Toast.makeText(this, "Connected: $it", Toast.LENGTH_SHORT).show()
                     showHome()
@@ -202,16 +210,12 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        val saveWithoutTestBtn = makeButton("Save Key & Continue", "#1E293B", "#F1F5F9") {
-            val prov = providers[spinner.selectedItemPosition]
-            val key = keyInput.text.toString().trim()
-            if (key.isEmpty()) {
-                statusLabel.text = "Please enter an API key!"
-                return@makeButton
-            }
-            vm.visionConfig.save(prov, key, urlInput.text.toString(), modelInput.text.toString())
+        val clearKeyBtn = makeButton("Clear AI Key (Use GNM Offline)", "#1E293B", "#F87171") {
+            vm.visionConfig.clear()
             showHome()
         }
+
+        val backBtn = makeButton("Back to 3D Studio", "#0E162B", "#F1F5F9") { showHome() }
 
         card.addView(title)
         card.addView(subtitle)
@@ -221,12 +225,9 @@ class MainActivity : ComponentActivity() {
         card.addView(modelInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
         card.addView(statusLabel)
         card.addView(saveBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
-        card.addView(saveWithoutTestBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
+        card.addView(clearKeyBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
+        card.addView(backBtn)
 
-        if (canCancel) {
-            val backBtn = makeButton("Back to 3D Studio", "#0E162B", "#94A3B8") { showHome() }
-            card.addView(backBtn)
-        }
         scroll.addView(card)
         rootLayout.addView(scroll, MATCH_PARENT, MATCH_PARENT)
     }
@@ -246,7 +247,7 @@ class MainActivity : ComponentActivity() {
             textSize = 18f
             setTextColor(Color.parseColor("#F1F5F9"))
         }
-        val keyBtn = makeButton("AI Key", "#1E293B", "#4CC9F0") { showSetup(canCancel = true) }
+        val keyBtn = makeButton("AI Key", "#1E293B", "#4CC9F0") { showSetup() }
         val resetBtn = makeButton("Reset", "#1E293B", "#F1F5F9") {
             vm.resetHeadState()
             glRenderer.orbitYaw = 0f; glRenderer.orbitPitch = 5f; glRenderer.cameraDistance = 2.65f
@@ -262,7 +263,7 @@ class MainActivity : ComponentActivity() {
         topBar.addView(objBtn)
         rootLayout.addView(topBar, MATCH_PARENT, WRAP_CONTENT)
 
-        // 2. AI Status Strip + Google GNM GLR Model Bar
+        // 2. Status Strip + Google GNM GLR Model Bar
         statusLabel = TextView(this).apply {
             text = vm.aiStatus.value
             textSize = 12f
@@ -341,7 +342,9 @@ class MainActivity : ComponentActivity() {
         val container = modeContainer ?: return
         container.removeAllViews()
         previewView = null
+        landmarkOverlay = null
         photoPreviewImg = null
+        photoOverlay = null
 
         when (mode) {
             WaveGnmMode.LIVE_CAMERA -> {
@@ -349,25 +352,33 @@ class MainActivity : ComponentActivity() {
                     orientation = LinearLayout.HORIZONTAL
                     setPadding(dp(10), dp(8), dp(10), dp(8))
                 }
+                val camFrame = FrameLayout(this)
                 val pv = PreviewView(this).apply {
                     scaleType = PreviewView.ScaleType.FIT_CENTER
                     previewView = this
                 }
+                val ov = LandmarkOverlayView(this).also { landmarkOverlay = it }
+                camFrame.addView(pv, MATCH_PARENT, MATCH_PARENT)
+                camFrame.addView(ov, MATCH_PARENT, MATCH_PARENT)
+
                 val controls = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(dp(10), 0, 0, 0)
                 }
-                val startBtn = makeButton("Start AI Mirror", "#4CC9F0", "#0B1020") {
-                    if (vm.toggleLiveAi()) {
-                        (it as Button).text = if (vm.isLiveAiActive.value) "Pause AI Mirror" else "Start AI Mirror"
-                    }
+                val startBtn = makeButton(
+                    if (vm.isLiveActive.value) "Pause Live Mirror" else "Start Live Mirror",
+                    "#4CC9F0",
+                    "#0B1020"
+                ) {
+                    val active = vm.toggleLiveTracking()
+                    (it as Button).text = if (active) "Pause Live Mirror" else "Start Live Mirror"
                 }
                 val switchCamBtn = makeButton("Switch Camera", "#1E293B", "#F1F5F9") {
                     useFrontCamera = !useFrontCamera
                     startCameraPreview()
                 }
                 val fpsNote = TextView(this).apply {
-                    text = "Face saamne rakhein — AI aapke face ko upar 3D Avatar mein mirror karega."
+                    text = "Face saamne rakhein: Download GLR (33 MB) se 729-pt real-time Same-Face 3D Mirror chalega!"
                     textSize = 11f
                     setTextColor(Color.parseColor("#94A3B8"))
                     setPadding(0, dp(8), 0, 0)
@@ -376,7 +387,7 @@ class MainActivity : ComponentActivity() {
                 controls.addView(switchCamBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
                 controls.addView(fpsNote)
 
-                row.addView(pv, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                row.addView(camFrame, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
                 row.addView(controls, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
                 container.addView(row, MATCH_PARENT, MATCH_PARENT)
 
@@ -394,18 +405,22 @@ class MainActivity : ComponentActivity() {
                     setPadding(dp(12), dp(8), dp(12), dp(8))
                 }
                 val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                val photoBtn = makeButton("Pick Photo (AI)", "#4CC9F0", "#0B1020") { photoPicker.launch("image/*") }
-                val videoBtn = makeButton("Pick Video (AI)", "#1E293B", "#F1F5F9") { videoPicker.launch("video/*") }
+                val photoBtn = makeButton("Pick Photo", "#4CC9F0", "#0B1020") { photoPicker.launch("image/*") }
+                val videoBtn = makeButton("Pick Video", "#1E293B", "#F1F5F9") { videoPicker.launch("video/*") }
                 btnRow.addView(photoBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
                 btnRow.addView(videoBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 col.addView(btnRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
 
+                val imgBox = FrameLayout(this)
                 val img = ImageView(this).apply {
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     visibility = View.GONE
                     photoPreviewImg = this
                 }
-                col.addView(img, LinearLayout.LayoutParams(MATCH_PARENT, dp(110)).apply { bottomMargin = dp(8) })
+                val pOv = LandmarkOverlayView(this).also { photoOverlay = it }
+                imgBox.addView(img, MATCH_PARENT, MATCH_PARENT)
+                imgBox.addView(pOv, MATCH_PARENT, MATCH_PARENT)
+                col.addView(imgBox, LinearLayout.LayoutParams(MATCH_PARENT, dp(120)).apply { bottomMargin = dp(8) })
 
                 col.addView(makeSlider("Face Width", -1f, 1f) { v -> vm.updateIdentity { it.copy(faceWidth = v) } })
                 col.addView(makeSlider("Jaw Width", -1f, 1f) { v -> vm.updateIdentity { it.copy(jawWidth = v) } })
@@ -462,19 +477,25 @@ class MainActivity : ComponentActivity() {
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                     .build()
 
+                var lastMs = 0L
                 analysis.setAnalyzer(cameraExecutor) { proxy ->
-                    val raw = proxy.toBitmap()
-                    val rot = proxy.imageInfo.rotationDegrees.toFloat()
-                    val m = Matrix().apply {
-                        postRotate(rot)
-                        if (useFrontCamera) postScale(-1f, 1f)
-                    }
-                    val oriented = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
-                    if (raw !== oriented) raw.recycle()
-                    try {
-                        vm.onCameraFrame(oriented)
-                    } finally {
-                        oriented.recycle()
+                    val now = System.currentTimeMillis()
+                    if (now - lastMs >= 66L) {
+                        lastMs = now
+                        val raw = proxy.toBitmap()
+                        val rot = proxy.imageInfo.rotationDegrees.toFloat()
+                        val m = Matrix().apply {
+                            postRotate(rot)
+                            if (useFrontCamera) postScale(-1f, 1f)
+                        }
+                        val oriented = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+                        if (raw !== oriented) raw.recycle()
+                        frameAspectRatio = oriented.width.toFloat() / oriented.height.coerceAtLeast(1)
+                        try {
+                            vm.onCameraFrame(oriented)
+                        } finally {
+                            oriented.recycle()
+                        }
                     }
                     proxy.close()
                 }
@@ -493,6 +514,37 @@ class MainActivity : ComponentActivity() {
                 statusLabel.text = "Camera error: ${e.localizedMessage}"
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun updateModelBar(st: ModelDownloadState) {
+        val lbl = modelBarLabel ?: return
+        val btn = modelBarBtn ?: return
+        when (st) {
+            is ModelDownloadState.NotDownloaded -> {
+                lbl.text = "Google GNM glr-v4 (33 MB) not downloaded"
+                lbl.setTextColor(Color.parseColor("#CBD5E1"))
+                btn.text = "Download GLR"
+                btn.isEnabled = true
+            }
+            is ModelDownloadState.Downloading -> {
+                lbl.text = "Downloading GLR edge_xxs (${"%.1f".format(st.bytesReadMb)} MB)..."
+                lbl.setTextColor(Color.parseColor("#4CC9F0"))
+                btn.text = "${(st.progress * 100).toInt()}%"
+                btn.isEnabled = false
+            }
+            is ModelDownloadState.Ready -> {
+                lbl.text = "GNM GLR 729-pt Ready (#${st.sha256Short})"
+                lbl.setTextColor(Color.parseColor("#4ADE80"))
+                btn.text = "Clear"
+                btn.isEnabled = true
+            }
+            is ModelDownloadState.Error -> {
+                lbl.text = "GLR error: ${st.message}"
+                lbl.setTextColor(Color.parseColor("#F87171"))
+                btn.text = "Retry"
+                btn.isEnabled = true
+            }
+        }
     }
 
     private fun makeInput(hintText: String, initial: String, isPassword: Boolean = false): EditText =
@@ -545,36 +597,40 @@ class MainActivity : ComponentActivity() {
         return wrap
     }
 
-    private fun updateModelBar(st: ModelDownloadState) {
-        val lbl = modelBarLabel ?: return
-        val btn = modelBarBtn ?: return
-        when (st) {
-            is ModelDownloadState.NotDownloaded -> {
-                lbl.text = "Google GNM GLR (33 MB) not downloaded"
-                lbl.setTextColor(Color.parseColor("#CBD5E1"))
-                btn.text = "Download GLR"
-                btn.isEnabled = true
-            }
-            is ModelDownloadState.Downloading -> {
-                lbl.text = "Downloading GLR edge_xxs (${"%.1f".format(st.bytesReadMb)} MB)..."
-                lbl.setTextColor(Color.parseColor("#4CC9F0"))
-                btn.text = "${(st.progress * 100).toInt()}%"
-                btn.isEnabled = false
-            }
-            is ModelDownloadState.Ready -> {
-                lbl.text = "GNM GLR 729-pt Ready (#${st.sha256Short})"
-                lbl.setTextColor(Color.parseColor("#4ADE80"))
-                btn.text = "Clear"
-                btn.isEnabled = true
-            }
-            is ModelDownloadState.Error -> {
-                lbl.text = "GLR error: ${st.message}"
-                lbl.setTextColor(Color.parseColor("#F87171"))
-                btn.text = "Retry"
-                btn.isEnabled = true
-            }
-        }
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+}
+
+private class LandmarkOverlayView(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#4CC9F0")
+        style = Paint.Style.FILL
+    }
+    private var pts = FloatArray(0)
+    private var frameAspect = 0.75f
+
+    fun updatePoints(points: FloatArray, aspect: Float) {
+        pts = points
+        frameAspect = aspect
+        postInvalidate()
     }
 
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (pts.size < 2 || width <= 0 || height <= 0) return
+        val viewAspect = width.toFloat() / height.toFloat()
+        val drawW: Float
+        val drawH: Float
+        if (viewAspect > frameAspect) {
+            drawH = height.toFloat()
+            drawW = drawH * frameAspect
+        } else {
+            drawW = width.toFloat()
+            drawH = drawW / frameAspect.coerceAtLeast(0.1f)
+        }
+        val ox = (width - drawW) * 0.5f
+        val oy = (height - drawH) * 0.5f
+        for (i in pts.indices step 2) {
+            canvas.drawCircle(ox + pts[i] * drawW, oy + pts[i + 1] * drawH, 2.5f, paint)
+        }
+    }
 }

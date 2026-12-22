@@ -2,6 +2,7 @@ package com.wavegnm.app.gnm
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.PointF
 import android.graphics.Rect
 import android.media.FaceDetector
@@ -17,10 +18,12 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.min
 
 data class GlrResult(
     val headState: GnmHeadState,
+    val landmarksNormalized: FloatArray,
     val numLandmarks: Int,
     val faceDetected: Boolean
 )
@@ -28,6 +31,8 @@ data class GlrResult(
 /**
  * Thread-safe google/GNM GLR (edge_xxs, 448x448 -> 729 dense facial + intraoral landmarks)
  * using Android's built-in FaceDetector for ROI framing and LiteRT Interpreter.
+ * Extracts pose (yaw/pitch/roll), expressions (jawOpen/smile/funnel/browRaise),
+ * identity proportions (faceWidth/jawWidth), skin tone RGB, and all 729 normalized landmarks.
  */
 class GnmGlrEngine {
 
@@ -76,6 +81,8 @@ class GnmGlrEngine {
         val shouldRecycle = soft !== rawBitmap
         try {
             val (roi, foundFace) = detectFaceRoi(soft)
+            val skinRgb = sampleSkinTone(soft, roi)
+
             synchronized(interpreterLock) {
                 val interp = interpreter ?: return null
                 val cropped = Bitmap.createBitmap(soft, roi.left, roi.top, roi.width(), roi.height())
@@ -120,14 +127,35 @@ class GnmGlrEngine {
                     fullPts[i * 2 + 1] = (roiTopN + ry * roiHN).coerceIn(0f, 1f)
                 }
 
-                val state = landmarksToGnmState(fullPts, rawVars, numPts, renderMode)
-                return GlrResult(state, numPts, foundFace)
+                val state = landmarksToGnmState(fullPts, rawVars, numPts, renderMode, skinRgb)
+                return GlrResult(state, fullPts, numPts, foundFace)
             }
         } catch (_: Throwable) {
             return null
         } finally {
             if (shouldRecycle) soft.recycle()
         }
+    }
+
+    private fun sampleSkinTone(bitmap: Bitmap, roi: Rect): FloatArray {
+        val cx = roi.centerX().coerceIn(0, bitmap.width - 1)
+        val cy = (roi.top + (roi.height() * 0.45f).toInt()).coerceIn(0, bitmap.height - 1)
+        var rSum = 0f; var gSum = 0f; var bSum = 0f; var cnt = 0
+        for (dy in -4..4 step 4) {
+            for (dx in -4..4 step 4) {
+                val px = bitmap.getPixel((cx + dx).coerceIn(0, bitmap.width - 1), (cy + dy).coerceIn(0, bitmap.height - 1))
+                rSum += Color.red(px) / 255f
+                gSum += Color.green(px) / 255f
+                bSum += Color.blue(px) / 255f
+                cnt++
+            }
+        }
+        val d = cnt.coerceAtLeast(1).toFloat()
+        return floatArrayOf(
+            (rSum / d).coerceIn(0.25f, 0.96f),
+            (gSum / d).coerceIn(0.18f, 0.85f),
+            (bSum / d).coerceIn(0.15f, 0.78f)
+        )
     }
 
     private fun parseMetadata(metadataFile: File?) {
@@ -197,7 +225,8 @@ class GnmGlrEngine {
         pts: FloatArray,
         variances: FloatArray?,
         n: Int,
-        renderMode: RenderMode
+        renderMode: RenderMode,
+        skinRgb: FloatArray
     ): GnmHeadState {
         var minX = 1f; var maxX = 0f; var minY = 1f; var maxY = 0f
         var sumX = 0f; var sumY = 0f; var sumW = 0f
@@ -213,8 +242,12 @@ class GnmGlrEngine {
         val boxCx = (minX + maxX) * 0.5f; val boxCy = (minY + maxY) * 0.5f
         val cx = sumX / sumW.coerceAtLeast(1e-4f); val cy = sumY / sumW.coerceAtLeast(1e-4f)
 
-        var mouthMinY = 1f; var mouthMaxY = 0f; var mouthMinX = 1f; var mouthMaxX = 0f
-        var mouthCount = 0; var browMinY = 1f; var browCount = 0
+        var mouthMinY = 1f; var mouthMaxY = 0f; var mouthMinX = 1f; var mouthMaxX = 0f; var mouthCount = 0
+        var browMinY = 1f; var browCount = 0
+        var jawMinX = 1f; var jawMaxX = 0f; var jawCount = 0
+        var leX = 0f; var leY = 0f; var leC = 0
+        var reX = 0f; var reY = 0f; var reC = 0
+
         for (i in 0 until n) {
             val x = pts[i * 2]; val y = pts[i * 2 + 1]
             val relY = (y - minY) / h; val relX = abs(x - boxCx) / w
@@ -225,20 +258,39 @@ class GnmGlrEngine {
             } else if (relY in 0.22f..0.35f && relX in 0.10f..0.35f) {
                 if (y < browMinY) browMinY = y
                 browCount++
+            } else if (relY in 0.34f..0.48f && relX in 0.12f..0.35f) {
+                if (x < boxCx) { leX += x; leY += y; leC++ } else { reX += x; reY += y; reC++ }
+            }
+            if (relY > 0.72f) {
+                if (x < jawMinX) jawMinX = x; if (x > jawMaxX) jawMaxX = x
+                jawCount++
             }
         }
         val jawOpen = if (mouthCount > 4) (((mouthMaxY - mouthMinY) / h - 0.08f) * 5.5f).coerceIn(0f, 1f) else 0f
-        val mouthSmile = if (mouthCount > 4) (((mouthMaxX - mouthMinX) / w - 0.26f) * 4.0f).coerceIn(0f, 1f) else 0f
+        val mouthW = if (mouthCount > 4) (mouthMaxX - mouthMinX) / w else 0.26f
+        val mouthSmile = ((mouthW - 0.26f) * 4.0f).coerceIn(0f, 1f)
+        val mouthFunnel = ((0.22f - mouthW) * 5.0f).coerceIn(0f, 0.8f)
         val browRaise = if (browCount > 4) ((0.30f - (browMinY - minY) / h) * 8.0f).coerceIn(-0.5f, 1.0f) else 0f
+
+        val roll = if (leC > 2 && reC > 2) {
+            val dx = (reX / reC) - (leX / leC)
+            val dy = (reY / reC) - (leY / leC)
+            Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat().coerceIn(-30f, 30f)
+        } else 0f
+
         val yaw = ((cx - boxCx) / w * 85f).coerceIn(-35f, 35f)
         val pitch = ((cy - boxCy) / h * 70f).coerceIn(-25f, 25f)
-        val aspect = ((w / h) - 0.78f) * 2.5f
+        val faceWidth = (((w / h) - 0.78f) * 2.5f).coerceIn(-0.8f, 0.8f)
+        val jawWidth = if (jawCount > 4) ((((jawMaxX - jawMinX) / w) - 0.68f) * 2.5f).coerceIn(-0.8f, 0.8f) else 0f
 
         return GnmHeadState(
-            identity = GnmIdentityParams(faceWidth = aspect.coerceIn(-0.8f, 0.8f)),
-            expression = GnmExpressionParams(jawOpen = jawOpen, mouthSmile = mouthSmile, browRaise = browRaise),
-            pose = GnmPoseParams(yawDeg = yaw, pitchDeg = pitch),
-            renderMode = renderMode
+            identity = GnmIdentityParams(faceWidth = faceWidth, jawWidth = jawWidth),
+            expression = GnmExpressionParams(
+                jawOpen = jawOpen, mouthSmile = mouthSmile, mouthFunnel = mouthFunnel, browRaise = browRaise
+            ),
+            pose = GnmPoseParams(yawDeg = yaw, pitchDeg = pitch, rollDeg = roll),
+            renderMode = renderMode,
+            skinR = skinRgb[0], skinG = skinRgb[1], skinB = skinRgb[2]
         )
     }
 

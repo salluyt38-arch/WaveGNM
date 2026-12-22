@@ -66,9 +66,15 @@ class GnmHeadMeshGenerator {
 
     fun loadFromAssets(context: Context): Boolean {
         return try {
-            context.assets.open("gnm_head_mobile.bin").use { loadFromStream(it) }
+            context.assets.open("gnm_head_mobile.bin.gz").use { raw ->
+                java.util.zip.GZIPInputStream(raw).use { gz -> loadFromStream(gz) }
+            }
         } catch (_: Throwable) {
-            false
+            try {
+                context.assets.open("gnm_head_mobile.bin").use { loadFromStream(it) }
+            } catch (_: Throwable) {
+                false
+            }
         }
     }
 
@@ -230,7 +236,12 @@ class GnmHeadMeshGenerator {
         }
 
         for (i in 0 until data.numVertices) {
-            val c = regionColor(data.regionIds[i].toInt(), mode)
+            val rid = data.regionIds[i].toInt()
+            val c = if (rid == REGION_SKIN && mode != RenderMode.ANATOMY) {
+                floatArrayOf(state.skinR, state.skinG, state.skinB)
+            } else {
+                regionColor(rid, mode)
+            }
             workColors[i * 3] = c[0]
             workColors[i * 3 + 1] = c[1]
             workColors[i * 3 + 2] = c[2]

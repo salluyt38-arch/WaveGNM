@@ -42,5 +42,8 @@ data class GnmHeadState(
     val identity: GnmIdentityParams = GnmIdentityParams(),
     val expression: GnmExpressionParams = GnmExpressionParams(),
     val pose: GnmPoseParams = GnmPoseParams(),
-    val renderMode: RenderMode = RenderMode.SHADED
+    val renderMode: RenderMode = RenderMode.SHADED,
+    val skinR: Float = 0.86f,
+    val skinG: Float = 0.72f,
+    val skinB: Float = 0.63f
 )

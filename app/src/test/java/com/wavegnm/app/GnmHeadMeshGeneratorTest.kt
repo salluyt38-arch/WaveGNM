@@ -42,11 +42,13 @@ class GnmHeadMeshGeneratorTest {
 
     @Test
     fun realGnmMobileBinaryLoadsAndDeformsCleanly() {
-        val binFile = java.io.File("src/main/assets/gnm_head_mobile.bin")
-        if (!binFile.exists()) return
+        val gzFile = java.io.File("src/main/assets/gnm_head_mobile.bin.gz")
+        if (!gzFile.exists()) return
         val gen = GnmHeadMeshGenerator()
-        val ok = binFile.inputStream().use { gen.loadFromStream(it) }
-        assertTrue("Expected gnm_head_mobile.bin to load", ok)
+        val ok = gzFile.inputStream().use { raw ->
+            java.util.zip.GZIPInputStream(raw).use { gz -> gen.loadFromStream(gz) }
+        }
+        assertTrue("Expected gnm_head_mobile.bin.gz to load", ok)
         assertTrue(gen.isRealGnmMesh)
         val mesh = gen.generate(GnmHeadState(expression = GnmExpressionParams(jawOpen = 0.8f)))
         assertEquals(17821 * 3, mesh.positions.size)
