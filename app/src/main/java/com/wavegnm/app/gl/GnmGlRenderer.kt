@@ -1,6 +1,7 @@
 package com.wavegnm.app.gl
 
 import android.content.Context
+import android.graphics.PixelFormat
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
@@ -35,6 +36,9 @@ class GnmGlRenderer(
 
     @Volatile
     var cameraDistance: Float = 2.65f
+
+    @Volatile
+    var isTransparentOverlay: Boolean = false
 
     private var program = 0
     private val projMatrix = FloatArray(16)
@@ -117,6 +121,11 @@ class GnmGlRenderer(
 
     override fun onDrawFrame(gl: GL10?) {
         try {
+            if (isTransparentOverlay) {
+                GLES20.glClearColor(0f, 0f, 0f, 0f)
+            } else {
+                GLES20.glClearColor(0.043f, 0.063f, 0.125f, 1.0f)
+            }
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
             if (program == 0) return
 
@@ -240,8 +249,12 @@ class GnmGlSurfaceView(
 
     init {
         setEGLContextClientVersion(2)
-        // Standard 16-bit depth, no strict alpha requirement for universal GPU compatibility
-        setEGLConfigChooser(true)
+        try {
+            setEGLConfigChooser(8, 8, 8, 8, 16, 0)
+            holder.setFormat(PixelFormat.TRANSLUCENT)
+        } catch (_: Throwable) {
+            setEGLConfigChooser(true)
+        }
         setRenderer(renderer)
         renderMode = RENDERMODE_CONTINUOUSLY
     }

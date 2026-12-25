@@ -59,6 +59,8 @@ class MainActivity : ComponentActivity() {
     private var frameAspectRatio = 0.75f
 
     private var modeContainer: FrameLayout? = null
+    private var glContainerView: FrameLayout? = null
+    private var arOverlayEnabled = false
     private var photoPreviewImg: ImageView? = null
     private var photoOverlay: LandmarkOverlayView? = null
 
@@ -147,6 +149,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showSetup() {
+        glView?.onPause()
         rootLayout.removeAllViews()
         glView = null
         previewView = null
@@ -185,6 +188,7 @@ class MainActivity : ComponentActivity() {
         val keyInput = makeInput("Paste API Key (AIza..., sk-..., gsk_..., sk-or-...)", existing?.apiKey.orEmpty(), isPassword = true)
         val urlInput = makeInput("Base URL (optional for Auto/Preset)", existing?.baseUrl.orEmpty())
         val modelInput = makeInput("Model Name (e.g. gemini-2.5-flash, gpt-4o-mini)", existing?.model.orEmpty())
+        val backendInput = makeInput("WaveGNM Backend URL (e.g. http://10.0.2.2:8080)", vm.backendClient.getBaseUrl())
 
         statusLabel = TextView(this).apply {
             text = vm.aiStatus.value
@@ -194,6 +198,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val saveBtn = makeButton("Save & Test AI Key", "#4CC9F0", "#0B1020") {
+            vm.backendClient.setBaseUrl(backendInput.text.toString())
             val prov = providers[spinner.selectedItemPosition]
             val key = keyInput.text.toString().trim()
             if (key.isEmpty()) {
@@ -215,7 +220,10 @@ class MainActivity : ComponentActivity() {
             showHome()
         }
 
-        val backBtn = makeButton("Back to 3D Studio", "#0E162B", "#F1F5F9") { showHome() }
+        val backBtn = makeButton("Save Backend & Back", "#0E162B", "#F1F5F9") {
+            vm.backendClient.setBaseUrl(backendInput.text.toString())
+            showHome()
+        }
 
         card.addView(title)
         card.addView(subtitle)
@@ -223,6 +231,7 @@ class MainActivity : ComponentActivity() {
         card.addView(keyInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
         card.addView(urlInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
         card.addView(modelInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        card.addView(backendInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
         card.addView(statusLabel)
         card.addView(saveBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
         card.addView(clearKeyBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
@@ -233,6 +242,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showHome() {
+        glView?.onPause()
         rootLayout.removeAllViews()
 
         // 1. Top Header Bar
@@ -247,7 +257,13 @@ class MainActivity : ComponentActivity() {
             textSize = 18f
             setTextColor(Color.parseColor("#F1F5F9"))
         }
-        val keyBtn = makeButton("AI Key", "#1E293B", "#4CC9F0") { showSetup() }
+        val keyBtn = makeButton("Setup", "#1E293B", "#4CC9F0") { showSetup() }
+        val syncBtn = makeButton("Sync", "#1E293B", "#4ADE80") {
+            vm.syncToBackend { res ->
+                res.onSuccess { id -> Toast.makeText(this, "Synced Session #$id", Toast.LENGTH_SHORT).show() }
+                    .onFailure { err -> Toast.makeText(this, "Sync failed: ${err.localizedMessage}", Toast.LENGTH_SHORT).show() }
+            }
+        }
         val resetBtn = makeButton("Reset", "#1E293B", "#F1F5F9") {
             vm.resetHeadState()
             glRenderer.orbitYaw = 0f; glRenderer.orbitPitch = 5f; glRenderer.cameraDistance = 2.65f
@@ -258,8 +274,9 @@ class MainActivity : ComponentActivity() {
             }
         }
         topBar.addView(brand, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        topBar.addView(keyBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(6) })
-        topBar.addView(resetBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(6) })
+        topBar.addView(keyBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(4) })
+        topBar.addView(syncBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(4) })
+        topBar.addView(resetBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(4) })
         topBar.addView(objBtn)
         rootLayout.addView(topBar, MATCH_PARENT, WRAP_CONTENT)
 
@@ -298,10 +315,10 @@ class MainActivity : ComponentActivity() {
         rootLayout.addView(modelBar, MATCH_PARENT, WRAP_CONTENT)
         updateModelBar(vm.modelState.value)
 
-        // 3. Top 3D OpenGL ES GNM Head Viewport (46% height)
+        // 3. Top 3D OpenGL ES GNM Head Viewport (46% height, or 90% in AR Overlay mode)
         val glContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0E162B"))
-        }
+        }.also { glContainerView = it }
         val gView = GnmGlSurfaceView(this, glRenderer).also { glView = it }
         glContainer.addView(gView, MATCH_PARENT, MATCH_PARENT)
 
@@ -313,11 +330,23 @@ class MainActivity : ComponentActivity() {
             val b = makeButton(rm.label, "#1E293B", "#F1F5F9") { vm.setRenderMode(rm) }
             renderBar.addView(b, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(6) })
         }
+        val arBtn = makeButton(if (arOverlayEnabled) "Split View" else "AR Overlay", "#F72585", "#FFFFFF") {
+            arOverlayEnabled = !arOverlayEnabled
+            if (arOverlayEnabled && vm.mode.value != WaveGnmMode.LIVE_CAMERA) {
+                vm.selectMode(WaveGnmMode.LIVE_CAMERA)
+            }
+            showHome()
+        }
+        renderBar.addView(arBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         glContainer.addView(renderBar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
-        rootLayout.addView(glContainer, LinearLayout.LayoutParams(MATCH_PARENT, 0, 0.46f))
+        val glWeight = if (arOverlayEnabled && vm.mode.value == WaveGnmMode.LIVE_CAMERA) 0.90f else 0.46f
+        rootLayout.addView(glContainer, LinearLayout.LayoutParams(MATCH_PARENT, 0, glWeight))
 
-        // 4. Mode Content Container (44% height)
+        // 4. Mode Content Container (44% height, hidden in AR Overlay mode)
         val mContainer = FrameLayout(this).also { modeContainer = it }
+        if (arOverlayEnabled && vm.mode.value == WaveGnmMode.LIVE_CAMERA) {
+            mContainer.visibility = View.GONE
+        }
         rootLayout.addView(mContainer, LinearLayout.LayoutParams(MATCH_PARENT, 0, 0.44f))
 
         // 5. Bottom Mode Tabs
@@ -328,6 +357,12 @@ class MainActivity : ComponentActivity() {
         }
         WaveGnmMode.entries.forEach { m ->
             val btn = makeButton(m.title, "#1E293B", "#F1F5F9") {
+                if (m != WaveGnmMode.LIVE_CAMERA && arOverlayEnabled) {
+                    arOverlayEnabled = false
+                    vm.selectMode(m)
+                    showHome()
+                    return@makeButton
+                }
                 vm.selectMode(m)
                 renderModePanel(m)
             }
@@ -350,6 +385,29 @@ class MainActivity : ComponentActivity() {
 
         when (mode) {
             WaveGnmMode.LIVE_CAMERA -> {
+                if (arOverlayEnabled) {
+                    val glBox = glContainerView
+                    val gView = glView
+                    if (glBox != null && gView != null) {
+                        glRenderer.isTransparentOverlay = true
+                        gView.setZOrderMediaOverlay(true)
+                        val pv = PreviewView(this).apply {
+                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                            scaleType = PreviewView.ScaleType.FIT_CENTER
+                            previewView = this
+                        }
+                        val ov = LandmarkOverlayView(this).also { landmarkOverlay = it }
+                        glBox.addView(pv, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                        glBox.addView(ov, 1, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                    }
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                        startCameraPreview()
+                    } else {
+                        cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                    }
+                    return
+                }
+                glRenderer.isTransparentOverlay = false
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     setPadding(dp(10), dp(8), dp(10), dp(8))

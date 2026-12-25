@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.wavegnm.app.gl.GnmHeadMeshGenerator
 import com.wavegnm.app.gnm.AudioWaveDriver
 import com.wavegnm.app.gnm.AudioWaveFrame
+import com.wavegnm.app.gnm.BackendClient
 import com.wavegnm.app.gnm.GnmAiEngine
 import com.wavegnm.app.gnm.GnmGlrEngine
 import com.wavegnm.app.gnm.GnmModelManager
@@ -39,6 +40,7 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
 
     val visionConfig = VisionConfig(application)
     val modelManager = GnmModelManager(application)
+    val backendClient = BackendClient(application)
     val meshGenerator = GnmHeadMeshGenerator()
     private val glrEngine = GnmGlrEngine()
     private val audioWaveDriver = AudioWaveDriver()
@@ -150,15 +152,6 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
                     _aiStatus.value = "GNM GLR 729-pt Live Mirror Active!"
                 }
             }
-        }
-    }
-
-    fun clearGlrModelCache() {
-        viewModelScope.launch {
-            glrEngine.close()
-            _landmarksNormalized.value = FloatArray(0)
-            modelManager.clearCache()
-            _aiStatus.value = "GLR cache cleared"
         }
     }
 
@@ -465,6 +458,18 @@ class WaveGnmViewModel(application: Application) : AndroidViewModel(application)
     fun stopAudioWave() {
         _isAudioRunning.value = false
         audioWaveDriver.stop()
+    }
+
+    fun syncToBackend(onDone: (Result<Int>) -> Unit) {
+        val snapshot = _headState.value
+        val curMode = _mode.value
+        viewModelScope.launch {
+            _aiStatus.value = "Syncing 3D GNM Head to backend..."
+            val res = withContext(Dispatchers.IO) { backendClient.syncSession(snapshot, curMode) }
+            res.onSuccess { id -> _aiStatus.value = "Synced Session #$id to WaveGNM Backend" }
+                .onFailure { err -> _aiStatus.value = "Sync failed: ${err.localizedMessage?.take(60)}" }
+            onDone(res)
+        }
     }
 
     override fun onCleared() {
